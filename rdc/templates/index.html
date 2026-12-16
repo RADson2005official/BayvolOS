@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Stockpile Volume Measurement System</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+    <header class="app-header">
+        <div class="app-header-main">
+            <h1>Stockpile Volume Measurement System</h1>
+            <p class="app-subtitle">Calibrated 3D Shed-Bay Reconstruction, Geospatial Solar SfS &amp; VLM Semantic Scene Analyzer</p>
+        </div>
+        <div id="status" class="status-banner" role="status" aria-live="polite">Status: Application loaded.</div>
+    </header>
+
+    <section class="controls" aria-label="Load Data and Pipeline Configuration">
+        <div class="section-title-row">
+            <h2>Load Data &amp; Pipeline Configuration</h2>
+            <div class="status-pills-row">
+                <span id="exifStatus" class="exif-status-pill" data-state="idle">EXIF: Select image(s) to auto-detect GPS &amp; time</span>
+                <span id="loadStatus" class="load-status-pill">Select top and front view images.</span>
+            </div>
+        </div>
+        <div class="upload-bar">
+            <div class="control-field">
+                <label for="topImageFile">Top View Image:</label>
+                <input type="file" id="topImageFile" name="topImageFile" accept="image/*">
+            </div>
+            <div class="control-field">
+                <label for="frontImageFile">Front View Image:</label>
+                <input type="file" id="frontImageFile" name="frontImageFile" accept="image/*">
+            </div>
+            <div class="control-action">
+                <button id="processUploadedBtn" class="btn-primary" disabled title="Extracts EXIF metadata from originals, optimizes large images (&gt;1600 px) client-side, and runs 3D reconstruction">Upload and Process</button>
+            </div>
+        </div>
+
+        <div class="config-panels-grid">
+            <!-- 1) 3D Calibration & Geometry Controls -->
+            <div class="config-card" aria-label="3D Calibration and Geometry Controls">
+                <div class="config-card-head">
+                    <h3>3D Calibration &amp; Geometry</h3>
+                    <span class="config-tag">Metric X/Y/Z</span>
+                </div>
+                <div class="cal-mode-switch" role="radiogroup" aria-label="Calibration Mode">
+                    <label class="cal-mode-option">
+                        <input type="radio" id="calModeBay" name="calibrationMode" value="bay_dimensions" checked>
+                        <span>Bay Dimensions (Recommended)</span>
+                    </label>
+                    <label class="cal-mode-option">
+                        <input type="radio" id="calModeScale" name="calibrationMode" value="scale_factor">
+                        <span>Manual Scale Factor (m/px)</span>
+                    </label>
+                </div>
+                <div id="bay-dimensions-fields" class="config-fields-grid config-fields-three">
+                    <div class="control-field">
+                        <label for="bayWidth">Bay Width X (m):</label>
+                        <input type="number" id="bayWidth" name="bayWidth" value="10.0" step="0.1" min="0.1" placeholder="10.0">
+                    </div>
+                    <div class="control-field">
+                        <label for="bayLength">Bay Length Y (m):</label>
+                        <input type="number" id="bayLength" name="bayLength" value="12.0" step="0.1" min="0.1" placeholder="12.0">
+                    </div>
+                    <div class="control-field">
+                        <label for="wallHeight">Wall Height (m):</label>
+                        <input type="number" id="wallHeight" name="wallHeight" value="2.5" step="0.1" min="0.1" placeholder="Optional (2.5)">
+                    </div>
+                </div>
+                <div id="scale-factor-fields" class="config-fields-grid" style="display: none;">
+                    <div class="control-field control-field-compact">
+                        <label for="scaleFactor">Scale Factor (m/px):</label>
+                        <input type="number" id="scaleFactor" name="scaleFactor" value="0.01" step="0.001" min="0.0001">
+                    </div>
+                    <p class="config-hint">Applies uniform m/px to Top bay footprint and matches Front bay width with angle-of-repose bounds.</p>
+                </div>
+                <div class="recal-row">
+                    <button type="button" id="applyRecalibrateBtn" class="btn-secondary btn-sm" disabled title="Recompute volume &amp; 3D mesh from cached CV/VLM state in &lt;25 ms">Apply Calibration (Instant)</button>
+                    <span id="recalTimingBadge" class="config-hint">Process images once to enable instant recalibration</span>
+                </div>
+                <div class="preset-row" aria-label="Saved Bay Presets">
+                    <div class="control-field">
+                        <label for="bayPresetSelect">Saved Bay Preset:</label>
+                        <select id="bayPresetSelect">
+                            <option value="">-- Select Saved Bay --</option>
+                        </select>
+                    </div>
+                    <div class="control-field">
+                        <label for="bayPresetName">Preset Name:</label>
+                        <input type="text" id="bayPresetName" placeholder="e.g. Bay 1">
+                    </div>
+                    <div class="preset-actions">
+                        <button type="button" id="savePresetBtn" class="btn-secondary btn-sm">Save Preset</button>
+                        <button type="button" id="deletePresetBtn" class="btn-mini-link" disabled>Delete</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 2) Geospatial & Solar Lighting Panel -->
+            <div class="config-card" aria-label="Geospatial and Solar Lighting Controls">
+                <div class="config-card-head">
+                    <h3>Geospatial &amp; Solar Lighting</h3>
+                    <button type="button" id="clearGeoBtn" class="btn-mini-link" title="Clear geospatial coordinates and time">Clear</button>
+                </div>
+                <div class="config-fields-grid config-fields-two">
+                    <div class="control-field">
+                        <label for="latitude">Latitude (&deg;):</label>
+                        <input type="number" id="latitude" name="latitude" step="0.000001" min="-90" max="90" placeholder="Auto EXIF (e.g. 19.8396)">
+                    </div>
+                    <div class="control-field">
+                        <label for="longitude">Longitude (&deg;):</label>
+                        <input type="number" id="longitude" name="longitude" step="0.000001" min="-180" max="180" placeholder="Auto EXIF (e.g. 75.4296)">
+                    </div>
+                    <div class="control-field">
+                        <label for="captureTime">Capture Time (ISO):</label>
+                        <input type="text" id="captureTime" name="captureTime" placeholder="Auto EXIF (YYYY-MM-DDTHH:MM:SS)">
+                    </div>
+                    <div class="control-field">
+                        <label for="bayAzimuth">Bay Compass Bearing (&deg;):</label>
+                        <input type="number" id="bayAzimuth" name="bayAzimuth" value="0" step="1" min="0" max="360" placeholder="0 (North)">
+                    </div>
+                </div>
+                <div id="exifMetaDetails" class="config-hint">Select image files to auto-extract EXIF GPS, capture time, and lens focal length.</div>
+            </div>
+
+            <!-- 3) VLM Semantic Scene Analyzer Controls -->
+            <div class="config-card" aria-label="VLM Semantic Scene Analyzer Controls">
+                <div class="config-card-head">
+                    <h3>VLM Semantic Scene Analyzer</h3>
+                    <span class="config-tag">Sand / Shadow / Shed</span>
+                </div>
+                <div class="config-fields-grid">
+                    <div class="control-field">
+                        <label for="vlmProvider">Scene Analyzer Provider:</label>
+                        <select id="vlmProvider" name="vlmProvider">
+                            <option value="auto" selected>Auto (VLM -&gt; Semantic CV)</option>
+                            <option value="ollama">Local Ollama Vision</option>
+                            <option value="gemini">Gemini Vision</option>
+                            <option value="openai">OpenAI Vision</option>
+                            <option value="semantic_cv">Semantic CV Only</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="config-fields-grid config-fields-two">
+                    <div class="control-field">
+                        <label for="vlmModel">Model (Optional):</label>
+                        <input type="text" id="vlmModel" name="vlmModel" placeholder="Auto default model">
+                    </div>
+                    <div class="control-field">
+                        <label for="vlmApiKey">API Key (Session Only):</label>
+                        <input type="password" id="vlmApiKey" name="vlmApiKey" autocomplete="new-password" placeholder="Optional (not saved)">
+                    </div>
+                </div>
+                <p class="config-hint">API key is transmitted only with the active request and is never persisted or logged.</p>
+            </div>
+        </div>
+
+        <div class="directory-bar">
+            <label for="dirPath">Image Directory:</label>
+            <input type="text" id="dirPath" name="dirPath" size="50" placeholder="Enter full path to image directory">
+            <button id="loadImagesBtn" class="btn-secondary">Load Images</button>
+        </div>
+    </section>
+
+    <div class="container">
+        <div class="processing">
+            <h2>Image Processing</h2>
+            <div id="navigation">
+                <button id="prevBtn" disabled>&lt; Previous</button>
+                <span id="pairInfo">No images loaded</span>
+                <button id="nextBtn" disabled>Next &gt;</button>
+            </div>
+            <div class="image-display">
+                <div id="topView" class="preview-card">
+                    <div class="preview-card-head">
+                        <h3>Top View</h3>
+                        <span id="topCornersBadge" class="calib-badge">0/4 corners</span>
+                    </div>
+                    <div class="preview-img-wrap">
+                        <img id="topImage" src="" alt="Top View Image">
+                        <canvas id="topOverlayCanvas" class="calib-overlay-canvas"></canvas>
+                    </div>
+                    <div class="calib-click-bar">
+                        <button type="button" id="calTopCornersBtn" class="btn-secondary btn-sm" disabled>Calibrate 4 Bay Corners</button>
+                        <button type="button" id="clearTopCornersBtn" class="btn-mini-link" disabled>Clear</button>
+                    </div>
+                </div>
+                <div id="frontView" class="preview-card">
+                    <div class="preview-card-head">
+                        <h3>Front View</h3>
+                        <span id="frontWallBadge" class="calib-badge">0/2 wall pts</span>
+                    </div>
+                    <div class="preview-img-wrap">
+                        <img id="frontImage" src="" alt="Front View Image">
+                        <canvas id="frontOverlayCanvas" class="calib-overlay-canvas"></canvas>
+                    </div>
+                    <div class="calib-click-bar">
+                        <button type="button" id="calFrontWallBtn" class="btn-secondary btn-sm" disabled>Calibrate Wall Height</button>
+                        <button type="button" id="clearFrontWallBtn" class="btn-mini-link" disabled>Clear</button>
+                    </div>
+                </div>
+            </div>
+            <div id="processing-controls">
+                <button id="processCurrentBtn" disabled>Process Current</button>
+                <button id="processAllBtn" disabled>Process All</button>
+            </div>
+            <div id="settings">
+                <h3>Pipeline Settings</h3>
+                <div class="radio-group">
+                    <label>
+                        <input type="radio" name="pipelineMode" value="original" checked> Original
+                    </label>
+                    {% if enhanced_available %}
+                    <label>
+                        <input type="radio" name="pipelineMode" value="enhanced"> Enhanced
+                    </label>
+                    {% endif %}
+                </div>
+                {% if enhanced_available %}
+                <div id="enhanced-options" style="display: none;">
+                    <h4>Enhanced Options</h4>
+                    <label><input type="checkbox" id="useStereo"> Use Stereo Vision</label><br>
+                    <label><input type="checkbox" id="useDepthAware" checked> Use Depth-Aware Segmentation</label><br>
+                    <label><input type="checkbox" id="enableValidation" checked> Enable Validation Metrics</label><br>
+                    <label for="temperature">Temperature (°C):</label>
+                    <input type="number" id="temperature" value="20.0" step="0.1"><br>
+                    <label for="calibrationFile">Calibration File:</label>
+                    <input type="text" id="calibrationFile" placeholder="Path to .npz or .json"><br>
+                    <label for="thermalModelFile">Thermal Model:</label>
+                    <input type="text" id="thermalModelFile" placeholder="Path to .json"><br>
+                </div>
+                {% else %}
+                <p class="muted-note"><small>(Enhanced pipeline modules not available)</small></p>
+                {% endif %}
+            </div>
+            <div id="synthetic-controls">
+                <h3>Synthetic Data</h3>
+                {% if enhanced_available %}
+                <label for="syntheticCount">Number of samples:</label>
+                <input type="number" id="syntheticCount" value="10" min="1">
+                <button id="generateSyntheticBtn">Generate Data</button>
+                {% else %}
+                <p class="muted-note"><small>(Synthetic data generation requires enhanced modules)</small></p>
+                {% endif %}
+            </div>
+        </div>
+
+        <div class="results-vis">
+            <h2>Results &amp; Visualization</h2>
+            <div id="visualization" class="viz-panel">
+                <div class="viz-placeholder">3D Visualization Area — Upload &amp; process Top and Front views to inspect the 3D Wave Surface</div>
+            </div>
+
+            <!-- Calibrated Geometry, Solar Lighting & VLM Scene Understanding Insights -->
+            <div id="analysis-insights" class="analysis-insights" style="display: none;">
+                <div class="insights-two-col">
+                    <div id="calibration-summary-card" class="insight-card">
+                        <div class="insight-card-head">
+                            <h3>3D Calibration Metrics</h3>
+                            <span id="calModeBadge" class="insight-badge badge-blue">Bay Dimensions</span>
+                        </div>
+                        <div class="insight-metrics-grid">
+                            <div class="metric-box">
+                                <span class="metric-label">Calibrated Bay (X &times; Y)</span>
+                                <strong id="calBayXY" class="metric-val">&mdash;</strong>
+                            </div>
+                            <div class="metric-box">
+                                <span class="metric-label">Calibrated Z max</span>
+                                <strong id="calZMax" class="metric-val">&mdash;</strong>
+                            </div>
+                            <div class="metric-box">
+                                <span class="metric-label">Mean Height / Wall Ref</span>
+                                <strong id="calZMean" class="metric-val">&mdash;</strong>
+                            </div>
+                            <div class="metric-box">
+                                <span class="metric-label">Front Scale / Fill</span>
+                                <strong id="calFrontScale" class="metric-val">&mdash;</strong>
+                            </div>
+                        </div>
+                        <div class="insight-foot-line">
+                            <span class="foot-label">Method:</span>
+                            <span id="calMethodText" class="foot-text">&mdash;</span>
+                        </div>
+                    </div>
+
+                    <div id="solar-summary-card" class="insight-card">
+                        <div class="insight-card-head">
+                            <h3>Solar &amp; Geospatial Context</h3>
+                            <span id="solarLightingBadge" class="insight-badge badge-muted">Not Provided</span>
+                        </div>
+                        <div class="insight-metrics-grid insight-metrics-three">
+                            <div class="metric-box">
+                                <span class="metric-label">Solar Elevation</span>
+                                <strong id="solarElevVal" class="metric-val">&mdash;</strong>
+                            </div>
+                            <div class="metric-box">
+                                <span class="metric-label">Solar Azimuth</span>
+                                <strong id="solarAzimVal" class="metric-val">&mdash;</strong>
+                            </div>
+                            <div class="metric-box">
+                                <span class="metric-label">Rel. Bay Angle</span>
+                                <strong id="solarRelAngleVal" class="metric-val">&mdash;</strong>
+                            </div>
+                        </div>
+                        <div class="insight-foot-line">
+                            <span class="foot-label">Source:</span>
+                            <span id="solarSourceText" class="foot-text">&mdash;</span>
+                        </div>
+                        <div class="insight-foot-line">
+                            <span class="foot-label">Geo/Shadow:</span>
+                            <span id="solarCoordsText" class="foot-text">&mdash;</span>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="vlm-summary-card" class="insight-card vlm-card">
+                    <div class="insight-card-head">
+                        <div class="vlm-title-group">
+                            <h3>VLM Scene Understanding</h3>
+                            <span id="vlmModeBadge" class="insight-badge badge-blue">Semantic CV</span>
+                        </div>
+                        <span id="vlmConfidenceBadge" class="insight-badge badge-green">Confidence: &mdash;</span>
+                    </div>
+                    <div class="vlm-meta-chips">
+                        <span class="vlm-chip">Material: <strong id="vlmMaterialVal">&mdash;</strong></span>
+                        <span class="vlm-chip">Height/Wall Ratio: <strong id="vlmHwRatioVal">&mdash;</strong></span>
+                        <span class="vlm-chip">Shed/Roof: <strong id="vlmShedVal">&mdash;</strong></span>
+                        <span class="vlm-chip">Retaining Walls: <strong id="vlmWallsVal">&mdash;</strong></span>
+                    </div>
+                    <div class="vlm-breakdown-grid">
+                        <div class="vlm-view-breakdown">
+                            <div class="vlm-view-label">Top View Segmentation (Sand vs Shadow vs Shed vs Walls)</div>
+                            <div id="vlmTopBreakdown" class="vlm-stacked-wrap"></div>
+                        </div>
+                        <div class="vlm-view-breakdown">
+                            <div class="vlm-view-label">Front View Segmentation (Sand vs Shadow vs Shed vs Walls)</div>
+                            <div id="vlmFrontBreakdown" class="vlm-stacked-wrap"></div>
+                        </div>
+                    </div>
+                    <div class="vlm-legend-row">
+                        <span class="legend-item"><i class="swatch swatch-sand"></i>Sand/Aggregate</span>
+                        <span class="legend-item"><i class="swatch swatch-shadow"></i>Cast Shadow</span>
+                        <span class="legend-item"><i class="swatch swatch-shed"></i>Shed/Trusses/Sky</span>
+                        <span class="legend-item"><i class="swatch swatch-wall"></i>Walls/Floor</span>
+                    </div>
+                    <div id="vlmShadowRegions" class="vlm-shadow-regions"></div>
+                    <p id="vlmReasoningText" class="vlm-reasoning">&mdash;</p>
+                    <p id="vlmFallbackNote" class="vlm-fallback-note" style="display: none;"></p>
+                </div>
+            </div>
+
+            <div class="results-header-row">
+                <h3>Results</h3>
+                <div class="results-actions">
+                    <button id="saveResultsBtn" disabled>Save Results</button>
+                    <button type="button" id="exportCsvBtn" class="btn-secondary btn-sm" title="Download measurement history as stockpile_measurements.csv">Export CSV</button>
+                    <button type="button" id="exportJsonBtn" class="btn-secondary btn-sm" title="Download measurement history as stockpile_measurements.json">Export JSON</button>
+                </div>
+            </div>
+            <table id="results-table">
+                <thead>
+                    <tr>
+                        <th>Index</th>
+                        <th>Volume (m&sup3;)</th>
+                        <th>Bay (X &times; Y m)</th>
+                        <th>Z max (m)</th>
+                        <th>Calibration</th>
+                        <th>Timestamp</th>
+                    </tr>
+                </thead>
+                <tbody id="results-body">
+                    <!-- Results will be populated here -->
+                </tbody>
+            </table>
+            <div class="results-header-row history-header-row">
+                <h3>Saved Measurement History</h3>
+                <button type="button" id="clearHistoryBtn" class="btn-mini-link">Clear History</button>
+            </div>
+            <div class="history-table-wrap">
+                <table id="history-table">
+                    <thead>
+                        <tr>
+                            <th>Time</th>
+                            <th>Images</th>
+                            <th>Volume (m&sup3;)</th>
+                            <th>Z max (m)</th>
+                            <th>Bay (m)</th>
+                        </tr>
+                    </thead>
+                    <tbody id="history-body">
+                        <tr><td colspan="5" class="muted-note">No saved measurements yet.</td></tr>
+                    </tbody>
+                </table>
+            </div>
+            <h3>Console</h3>
+            <div id="console"></div>
+        </div>
+    </div>
+
+    <section id="pipeline-window" class="pipeline-window" aria-label="Processing Pipeline Layers">
+        <div class="pipeline-header">
+            <div class="pipeline-header-left">
+                <h2>Processing Pipeline Layers</h2>
+                <span id="pipelineLayerCount" class="pipeline-badge">0 layers</span>
+            </div>
+            <div id="pipeline-mode-toggle" class="pipeline-mode-toggle" role="group" aria-label="Pipeline View Mode" style="display: none;">
+                <button type="button" id="pipelineSingleModeBtn" class="pipeline-mode-btn active" aria-pressed="true">Single-Stage Inspector</button>
+                <button type="button" id="pipelineAllModeBtn" class="pipeline-mode-btn" aria-pressed="false">All-Layers Pipeline Flow</button>
+            </div>
+        </div>
+
+        <div id="pipeline-empty" class="pipeline-empty">
+            Upload and process Top View and Front View images to inspect the 6-stage visual pipeline flow (Original, VLM / Semantic Class Map, Solar-Aware Shadow &amp; Shed Compensation, Wave-Ridge &amp; Sun-Slope Gradient, Calibrated Bay &amp; Crest Overlay, 2D Elevation Heatmap).
+        </div>
+
+        <div id="pipeline-content" class="pipeline-content" style="display: none;">
+            <!-- Horizontal Visual Pipeline Flow Strip (Stage cards with thumbnails + arrows ->) -->
+            <div class="pipeline-flow-strip-wrap">
+                <div id="pipeline-tabs" class="pipeline-tabs pipeline-flow-strip" role="tablist" aria-label="Pipeline Stages"></div>
+            </div>
+
+            <!-- Single-Stage Inspector -->
+            <div id="pipeline-inspector-panel" class="pipeline-inspector-panel">
+                <div class="pipeline-inspector-bar">
+                    <div class="pipeline-inspector-heading">
+                        <span id="pipeline-stage-step-badge" class="pipeline-step-badge">Stage 1</span>
+                        <h3 id="pipeline-stage-title" class="pipeline-stage-title">Stage 1</h3>
+                    </div>
+                    <div class="pipeline-inspector-actions">
+                        <button type="button" id="pipelinePrevStageBtn" class="pipeline-step-nav-btn" title="Previous Stage">&larr; Prev Stage</button>
+                        <button type="button" id="pipelineNextStageBtn" class="pipeline-step-nav-btn" title="Next Stage">Next Stage &rarr;</button>
+                    </div>
+                </div>
+                <div id="pipeline-description" class="pipeline-description"></div>
+                <div id="pipeline-stage-view" class="pipeline-stage-view">
+                    <div class="pipeline-view-card">
+                        <div class="pipeline-view-card-head">
+                            <h4>Top View</h4>
+                            <button type="button" class="pipeline-inspect-btn" id="pipelineInspectTopBtn" title="Open Fullscreen Inspect">Inspect &#x2922;</button>
+                        </div>
+                        <div class="pipeline-img-trigger" id="pipeline-top-trigger" tabindex="0" role="button" aria-label="Inspect Top View fullscreen">
+                            <img id="pipeline-top-img" src="" alt="Pipeline Top View">
+                            <span class="pipeline-img-overlay-hint">Click to inspect</span>
+                        </div>
+                    </div>
+                    <div class="pipeline-view-card">
+                        <div class="pipeline-view-card-head">
+                            <h4>Front View</h4>
+                            <button type="button" class="pipeline-inspect-btn" id="pipelineInspectFrontBtn" title="Open Fullscreen Inspect">Inspect &#x2922;</button>
+                        </div>
+                        <div class="pipeline-img-trigger" id="pipeline-front-trigger" tabindex="0" role="button" aria-label="Inspect Front View fullscreen">
+                            <img id="pipeline-front-img" src="" alt="Pipeline Front View">
+                            <span class="pipeline-img-overlay-hint">Click to inspect</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- All-Layers Pipeline Flow -->
+            <div id="pipeline-all-grid" class="pipeline-all-grid" style="display: none;"></div>
+        </div>
+    </section>
+
+    <!-- Full-screen / Modal Image Inspect Lightbox -->
+    <div id="pipeline-lightbox" class="pipeline-lightbox" role="dialog" aria-modal="true" aria-labelledby="lightbox-title" hidden>
+        <div class="lightbox-backdrop" id="lightbox-backdrop"></div>
+        <div class="lightbox-dialog">
+            <div class="lightbox-header">
+                <div class="lightbox-meta">
+                    <span id="lightbox-stage-badge" class="lightbox-badge">Stage 1</span>
+                    <div class="lightbox-titles">
+                        <h3 id="lightbox-title">Layer Inspect</h3>
+                        <p id="lightbox-subtitle">Description</p>
+                    </div>
+                </div>
+                <div class="lightbox-controls">
+                    <div id="lightbox-view-switch" class="lightbox-segmented" role="group" aria-label="Switch Camera View">
+                        <button type="button" id="lightboxViewTopBtn" class="lightbox-seg-btn active">Top View</button>
+                        <button type="button" id="lightboxViewFrontBtn" class="lightbox-seg-btn">Front View</button>
+                    </div>
+                    <div id="lightbox-stage-nav" class="lightbox-nav-group">
+                        <button type="button" id="lightboxPrevBtn" class="lightbox-btn" title="Previous Stage (Left Arrow)">&larr; Prev</button>
+                        <button type="button" id="lightboxNextBtn" class="lightbox-btn" title="Next Stage (Right Arrow)">Next &rarr;</button>
+                    </div>
+                    <div class="lightbox-zoom-group">
+                        <button type="button" id="lightboxZoomOutBtn" class="lightbox-btn" title="Zoom Out">&minus;</button>
+                        <span id="lightboxZoomLabel" class="lightbox-zoom-label">Fit</span>
+                        <button type="button" id="lightboxZoomInBtn" class="lightbox-btn" title="Zoom In">+</button>
+                        <button type="button" id="lightboxZoomResetBtn" class="lightbox-btn" title="Reset Zoom">Fit</button>
+                    </div>
+                    <a id="lightboxDownloadLink" class="lightbox-btn lightbox-download-btn" href="#" download="pipeline-layer.png">Download</a>
+                    <button type="button" id="lightboxCloseBtn" class="lightbox-close-btn" aria-label="Close Inspect Modal" title="Close (Esc)">&times;</button>
+                </div>
+            </div>
+            <div id="lightbox-stage-area" class="lightbox-stage-area">
+                <img id="lightbox-img" src="" alt="Fullscreen Layer Preview" draggable="false">
+            </div>
+            <div class="lightbox-footer">
+                <span id="lightbox-hint">Scroll or use +/- to zoom · Drag to pan when zoomed · Arrow keys switch stage · Esc to close</span>
+            </div>
+        </div>
+    </div>
+
+    <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

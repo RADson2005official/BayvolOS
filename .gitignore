@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+build/
+dist/
+
+# Virtual environments
+.venv/
+.venv-313/
+venv/
+env/
+*env*/
+.venv*/
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# Databases & local outputs
+db.sqlite3
+rdc/db.sqlite3
+*.sqlite3
+output/
+rdc/output/
+rdc/data/output/
+models/
+rdc/data/models/
+
+# Logs & temp artifacts
+*.log
+reorganize_log.txt
+
+# IDE & OS clutter
+.vscode/
+.idea/
+rdc/.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,11 @@
+# Lean production runtime dependencies for Stockpile Volume Measurement System
+# Excludes torch/torchvision, Django, and desktop GUI libraries for AWS Lambda container builds.
+Flask>=3.0.0,<4.0.0
+waitress>=3.0.0,<4.0.0
+opencv-python-headless>=4.8.0
+numpy>=1.24.0,<3.0.0
+scipy>=1.10.0
+scikit-image>=0.21.0
+matplotlib>=3.7.0
+pillow>=10.0.0
+boto3>=1.34.0

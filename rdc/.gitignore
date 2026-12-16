@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+.venv-313/
+*env*/
+.env
+
+# Database & local runtime artifacts
+db.sqlite3
+*.sqlite3
+output/
+data/output/
+models/
+image/
+
+# IDE
+.vscode/
+.idea/
+
+# Logs
+*.log

@@ -1,0 +1,185 @@
+name: Build and Deploy Stockpile Volume System to AWS Lambda
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-aws-stockpile-volume-system
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-southeast-2
+  ECR_REPOSITORY: stockpile-volume-system
+  LAMBDA_FUNCTION_NAME: stockpile-volume-system
+  AWS_DEPLOY_ROLE_ARN: arn:aws:iam::998802404003:role/stockpile-volume-github-deploy-role
+  LAMBDA_EXECUTION_ROLE_ARN: arn:aws:iam::998802404003:role/stockpile-volume-lambda-role
+  DYNAMODB_TABLE_NAME: stockpile-volume-system-data
+
+jobs:
+  build-and-deploy:
+    name: Build Arm64 Container and Bootstrap/Deploy Lambda
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up QEMU for Arm64 builds
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push Arm64 Lambda container image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./rdc
+          file: ./rdc/Dockerfile
+          platforms: linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}-${{ github.run_number }}
+            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
+
+      - name: Create or update AWS Lambda function, Function URL, and verify /healthz
+        env:
+          IMAGE_URI: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}-${{ github.run_number }}
+        run: |
+          set -euo pipefail
+
+          ENV_JSON="$(jq -nc \
+            --arg tbl "${DYNAMODB_TABLE_NAME}" \
+            '{"Variables":{"APP_DYNAMODB_TABLE":$tbl,"MPLCONFIGDIR":"/tmp/matplotlib","HOME":"/tmp","PORT":"5000","AWS_LWA_PORT":"5000","AWS_LWA_READINESS_CHECK_PATH":"/healthz","AWS_LWA_READINESS_CHECK_PORT":"5000"}}')"
+
+          set +e
+          GET_ERR="$(aws lambda get-function --function-name "${LAMBDA_FUNCTION_NAME}" 2>&1 >/dev/null)"
+          GET_RC=$?
+          set -e
+
+          if [ "${GET_RC}" -eq 0 ]; then
+            echo "Updating existing Lambda function ${LAMBDA_FUNCTION_NAME}..."
+            aws lambda update-function-code \
+              --function-name "${LAMBDA_FUNCTION_NAME}" \
+              --image-uri "${IMAGE_URI}"
+            aws lambda wait function-updated \
+              --function-name "${LAMBDA_FUNCTION_NAME}"
+            aws lambda update-function-configuration \
+              --function-name "${LAMBDA_FUNCTION_NAME}" \
+              --timeout 60 \
+              --memory-size 3008 \
+              --ephemeral-storage Size=512 \
+              --environment "${ENV_JSON}"
+            aws lambda wait function-updated \
+              --function-name "${LAMBDA_FUNCTION_NAME}"
+          elif printf '%s' "${GET_ERR}" | grep -q 'ResourceNotFoundException'; then
+            echo "Creating Lambda function ${LAMBDA_FUNCTION_NAME} (first-time bootstrap)..."
+            aws lambda create-function \
+              --function-name "${LAMBDA_FUNCTION_NAME}" \
+              --package-type Image \
+              --code "ImageUri=${IMAGE_URI}" \
+              --role "${LAMBDA_EXECUTION_ROLE_ARN}" \
+              --architectures arm64 \
+              --timeout 60 \
+              --memory-size 3008 \
+              --ephemeral-storage Size=512 \
+              --environment "${ENV_JSON}"
+            aws lambda wait function-active-v2 \
+              --function-name "${LAMBDA_FUNCTION_NAME}"
+          else
+            echo "${GET_ERR}" >&2
+            exit "${GET_RC}"
+          fi
+
+          aws lambda publish-version \
+            --function-name "${LAMBDA_FUNCTION_NAME}" \
+            --description "Deploy ${GITHUB_SHA::12} (run ${GITHUB_RUN_NUMBER})"
+
+          CORS_JSON='{"AllowOrigins":["*"],"AllowMethods":["GET","POST","DELETE","OPTIONS"],"AllowHeaders":["Content-Type","Accept"],"MaxAge":86400}'
+
+          set +e
+          URL_ERR="$(aws lambda get-function-url-config --function-name "${LAMBDA_FUNCTION_NAME}" 2>&1 >/dev/null)"
+          URL_RC=$?
+          set -e
+
+          if [ "${URL_RC}" -eq 0 ]; then
+            FUNCTION_URL="$(aws lambda update-function-url-config \
+              --function-name "${LAMBDA_FUNCTION_NAME}" \
+              --auth-type NONE \
+              --cors "${CORS_JSON}" \
+              --query 'FunctionUrl' --output text)"
+          elif printf '%s' "${URL_ERR}" | grep -q 'ResourceNotFoundException'; then
+            FUNCTION_URL="$(aws lambda create-function-url-config \
+              --function-name "${LAMBDA_FUNCTION_NAME}" \
+              --auth-type NONE \
+              --cors "${CORS_JSON}" \
+              --query 'FunctionUrl' --output text)"
+          else
+            echo "${URL_ERR}" >&2
+            exit "${URL_RC}"
+          fi
+
+          POLICY_JSON="$(aws lambda get-policy --function-name "${LAMBDA_FUNCTION_NAME}" --query 'Policy' --output text 2>/dev/null || echo '{}')"
+          if ! printf '%s' "${POLICY_JSON}" | jq -e '.Statement[]? | select(.Sid == "FunctionURLAllowPublicAccess")' >/dev/null; then
+            aws lambda add-permission \
+              --function-name "${LAMBDA_FUNCTION_NAME}" \
+              --statement-id FunctionURLAllowPublicAccess \
+              --action lambda:InvokeFunctionUrl \
+              --principal '*' \
+              --function-url-auth-type NONE
+          fi
+          if ! printf '%s' "${POLICY_JSON}" | jq -e '.Statement[]? | select(.Sid == "FunctionURLInvokeAllowPublicAccess")' >/dev/null; then
+            aws lambda add-permission \
+              --function-name "${LAMBDA_FUNCTION_NAME}" \
+              --statement-id FunctionURLInvokeAllowPublicAccess \
+              --action lambda:InvokeFunction \
+              --principal '*' \
+              --invoked-via-function-url
+          fi
+
+          HEALTH_URL="${FUNCTION_URL%/}/healthz"
+          echo "Verifying ${HEALTH_URL}..."
+          HEALTH_OK=0
+          RESPONSE=""
+          for attempt in $(seq 1 12); do
+            if RESPONSE="$(curl -fsS --max-time 30 "${HEALTH_URL}")"; then
+              echo "Health check passed on attempt ${attempt}: ${RESPONSE}"
+              HEALTH_OK=1
+              break
+            fi
+            echo "Attempt ${attempt}/12 not ready yet; retrying in 5s..."
+            sleep 5
+          done
+          if [ "${HEALTH_OK}" -ne 1 ]; then
+            echo "Health check failed at ${HEALTH_URL}" >&2
+            exit 1
+          fi
+
+          {
+            echo "### Stockpile Volume System Deployed"
+            echo "- **Lambda Function**: \`${LAMBDA_FUNCTION_NAME}\` (\`arm64\`, \`3008 MB\`, DynamoDB \`${DYNAMODB_TABLE_NAME}\`)"
+            echo "- **Image URI**: \`${IMAGE_URI}\`"
+            echo "- **Function URL**: ${FUNCTION_URL}"
+            echo "- **Health Check**: \`${RESPONSE}\`"
+            echo "- **Auth Trade-off**: Function URL uses \`AuthType=NONE\` with CORS enabled for prototype accessibility; add Amazon Cognito / \`AWS_IAM\` + CloudFront/WAF before production."
+          } >> "${GITHUB_STEP_SUMMARY}"

@@ -115,7 +115,7 @@ jobs:
             --function-name "${LAMBDA_FUNCTION_NAME}" \
             --description "Deploy ${GITHUB_SHA::12} (run ${GITHUB_RUN_NUMBER})"
 
-          CORS_JSON='{"AllowOrigins":["*"],"AllowMethods":["GET","POST","DELETE","OPTIONS"],"AllowHeaders":["Content-Type","Accept"],"MaxAge":86400}'
+          CORS_JSON='{"AllowOrigins":["*"],"AllowMethods":["GET","POST","DELETE"],"AllowHeaders":["Content-Type","Accept"],"MaxAge":86400}'
 
           set +e
           URL_ERR="$(aws lambda get-function-url-config --function-name "${LAMBDA_FUNCTION_NAME}" 2>&1 >/dev/null)"

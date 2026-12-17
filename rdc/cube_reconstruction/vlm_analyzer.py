@@ -25,6 +25,7 @@ import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -216,6 +217,13 @@ def _normalize_ollama_url(raw_host: str | None) -> str:
     if not host.startswith(("http://", "https://")):
         host = f"http://{host}"
     return host
+
+
+def _is_loopback_url(url: str) -> bool:
+    """Return True when a URL targets a local loopback host."""
+    parsed = urllib.parse.urlparse((url or "").strip())
+    host = (parsed.hostname or "").strip().lower()
+    return host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
 
 
 def _clamp_bbox(raw_bbox: Any, fallback: list[float]) -> list[float]:
@@ -1335,13 +1343,6 @@ def analyze_scene_with_vlm(
 
     # Resolve credentials without ever hardcoding secrets
     clean_api_key = api_key.strip() if isinstance(api_key, str) and api_key.strip() else None
-
-    cache_key = _build_vlm_cache_key(top_proc, front_proc, solar_ctx, prov, model, clean_api_key)
-    with _VLM_CACHE_LOCK:
-        cached_entry = _VLM_CACHE.get(cache_key)
-        if cached_entry is not None:
-            _VLM_CACHE.move_to_end(cache_key)
-            return _clone_vlm_result(cached_entry, orig_top_hw, orig_front_hw, cache_hit=True)
     gemini_key = clean_api_key if (prov == "gemini" or (clean_api_key and not clean_api_key.startswith("sk-"))) else None
     if gemini_key is None:
         gemini_key = _get_config_value("GEMINI_API_KEY", dotenv) or _get_config_value("GOOGLE_API_KEY", dotenv)
@@ -1354,6 +1355,17 @@ def analyze_scene_with_vlm(
     ollama_url = _normalize_ollama_url(
         _get_config_value("OLLAMA_BASE_URL", dotenv) or _get_config_value("OLLAMA_HOST", dotenv)
     )
+    is_serverless = bool(os.environ.get("AWS_LAMBDA_FUNCTION_NAME") or os.environ.get("AWS_EXECUTION_ENV"))
+
+    effective_key_for_hash = clean_api_key or gemini_key or openai_key
+    allow_auto_ollama = not (is_serverless and _is_loopback_url(ollama_url))
+    cache_prov = f"{prov}:local_ollama" if (prov == "auto" and allow_auto_ollama) else prov
+    cache_key = _build_vlm_cache_key(top_proc, front_proc, solar_ctx, cache_prov, model, effective_key_for_hash)
+    with _VLM_CACHE_LOCK:
+        cached_entry = _VLM_CACHE.get(cache_key)
+        if cached_entry is not None:
+            _VLM_CACHE.move_to_end(cache_key)
+            return _clone_vlm_result(cached_entry, orig_top_hw, orig_front_hw, cache_hit=True)
 
     vlm_payload: dict[str, Any] | None = None
     provider_used = "semantic_cv"
@@ -1368,7 +1380,10 @@ def analyze_scene_with_vlm(
                 attempts.append("gemini")
             if openai_key:
                 attempts.append("openai")
-            attempts.append("ollama")
+            # Skip local loopback Ollama probes in AWS Lambda / serverless containers
+            # unless a non-loopback OLLAMA_BASE_URL / OLLAMA_HOST is explicitly set.
+            if allow_auto_ollama:
+                attempts.append("ollama")
         elif prov in {"gemini", "openai", "ollama"}:
             attempts = [prov]
         else:
@@ -1420,7 +1435,10 @@ def analyze_scene_with_vlm(
                     mode = "vlm"
                     break
             except Exception as exc:
-                fallback_note = f"{cand} unavailable ({type(exc).__name__}: {str(exc)[:140]})"
+                # Keep fallback_note quiet in auto mode when optional local Ollama is absent,
+                # while surfacing failures for explicitly chosen providers or configured cloud keys.
+                if prov != "auto" or cand in {"gemini", "openai"}:
+                    fallback_note = f"{cand} unavailable ({type(exc).__name__}: {str(exc)[:140]})"
                 continue
 
     # Parse VLM hints if live VLM succeeded

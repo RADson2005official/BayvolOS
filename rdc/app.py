@@ -189,22 +189,126 @@ def _parse_bool_flag(raw_value, default=False):
     return str(raw_value).strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _parse_optional_json_points(raw_value, expected_count, field_name):
-    """Parse an optional JSON list of (x, y) points (or None)."""
+def _decode_optional_json_field(raw_value, field_name):
+    """Decode an optional JSON string or native structure, returning (data_or_None, err_or_None)."""
     if raw_value is None:
         return None, None
-    data = raw_value
     if isinstance(raw_value, str):
         s = raw_value.strip()
         if not s or s.lower() == "null":
             return None, None
         try:
-            data = json.loads(s)
+            return json.loads(s), None
         except ValueError:
             return None, f"Invalid JSON for {field_name}."
-    if not isinstance(data, list) or len(data) != expected_count:
+    return raw_value, None
+
+
+def _coerce_finite_coord(raw_num):
+    """Convert non-bool numeric coordinate to finite float, or return None."""
+    if isinstance(raw_num, bool) or raw_num is None:
+        return None
+    try:
+        val = float(raw_num)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _parse_optional_json_points(raw_value, expected_count, field_name, *, min_count=None, max_count=500):
+    """Parse an optional JSON list of (x, y) points with exact or minimum count bounds."""
+    data, err = _decode_optional_json_field(raw_value, field_name)
+    if err:
+        return None, err
+    if data is None:
+        return None, None
+    if not isinstance(data, list):
+        return None, f"{field_name} must be a list of points."
+    if len(data) == 0:
+        return None, None
+    if expected_count is not None and len(data) != expected_count:
         return None, f"{field_name} must contain exactly {expected_count} points."
-    return data, None
+    if min_count is not None and len(data) < min_count:
+        return None, f"{field_name} must contain at least {min_count} points."
+    if len(data) > max_count:
+        return None, f"{field_name} cannot exceed {max_count} points."
+
+    cleaned = []
+    for idx, pt in enumerate(data):
+        if isinstance(pt, dict):
+            xv = _coerce_finite_coord(pt.get("x"))
+            yv = _coerce_finite_coord(pt.get("y"))
+        elif isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            xv = _coerce_finite_coord(pt[0])
+            yv = _coerce_finite_coord(pt[1])
+        else:
+            return None, f"{field_name}[{idx}] must be [x, y] or {{x, y}}."
+        if xv is None or yv is None:
+            return None, f"{field_name}[{idx}] must have finite numeric coordinates."
+        cleaned.append([xv, yv])
+    return cleaned, None
+
+
+def _parse_optional_height_pins(raw_value, field_name="topHeightPins", *, max_count=200):
+    """Parse an optional JSON list of Top-View height pins {x, y, height_m}."""
+    data, err = _decode_optional_json_field(raw_value, field_name)
+    if err:
+        return None, err
+    if data is None:
+        return None, None
+    if not isinstance(data, list):
+        return None, f"{field_name} must be a list of height pins."
+    if len(data) == 0:
+        return None, None
+    if len(data) > max_count:
+        return None, f"{field_name} cannot exceed {max_count} pins."
+
+    pins = []
+    for idx, item in enumerate(data):
+        if isinstance(item, dict):
+            xv = _coerce_finite_coord(item.get("x"))
+            yv = _coerce_finite_coord(item.get("y"))
+            raw_h = item.get("height_m")
+            for k in ("height", "z_m", "z"):
+                if raw_h is None:
+                    raw_h = item.get(k)
+            hv = _coerce_finite_coord(raw_h)
+        elif isinstance(item, (list, tuple)) and len(item) >= 3:
+            xv = _coerce_finite_coord(item[0])
+            yv = _coerce_finite_coord(item[1])
+            hv = _coerce_finite_coord(item[2])
+        else:
+            return None, f"{field_name}[{idx}] must be {{x, y, height_m}} or [x, y, height_m]."
+        if xv is None or yv is None or hv is None:
+            return None, f"{field_name}[{idx}] must have finite numeric x, y, and height_m."
+        if hv <= 0.0 or hv > 30.0:
+            return None, f"{field_name}[{idx}] height_m must be > 0 and <= 30.0."
+        pins.append({"x": xv, "y": yv, "height_m": hv})
+    return pins, None
+
+
+def _parse_cv_config(payload=None):
+    """Parse optional Otsu threshold bias and Canny scale tuning parameters."""
+    otsu_bias, err_msg = _parse_optional_float(
+        _get_payload_value(payload, 'otsuBias', 'otsu_bias'),
+        'otsuBias',
+        min_val=-50.0,
+        max_val=50.0,
+    )
+    if err_msg:
+        return None, err_msg
+    canny_scale, err_msg = _parse_optional_float(
+        _get_payload_value(payload, 'cannyScale', 'canny_scale'),
+        'cannyScale',
+        min_val=0.3,
+        max_val=2.5,
+    )
+    if err_msg:
+        return None, err_msg
+    return {
+        "otsu_bias": int(round(otsu_bias)) if otsu_bias is not None else 0,
+        "canny_scale": float(canny_scale) if canny_scale is not None else 1.0,
+    }, None
 
 
 def _extract_calibration_params(payload=None):
@@ -608,6 +712,44 @@ def _run_pipeline_on_bytes(top_raw_bytes, front_raw_bytes, payload=None, top_nam
     if err_msg:
         return None, (jsonify({"error": err_msg}), 400)
 
+    top_pile_polygon, err_msg = _parse_optional_json_points(
+        _get_payload_value(payload, 'topPilePolygon', 'top_pile_polygon'),
+        None,
+        'topPilePolygon',
+        min_count=3,
+    )
+    if err_msg:
+        return None, (jsonify({"error": err_msg}), 400)
+
+    top_height_pins, err_msg = _parse_optional_height_pins(
+        _get_payload_value(payload, 'topHeightPins', 'top_height_pins'),
+        'topHeightPins',
+    )
+    if err_msg:
+        return None, (jsonify({"error": err_msg}), 400)
+
+    front_crest_points, err_msg = _parse_optional_json_points(
+        _get_payload_value(payload, 'frontCrestPoints', 'front_crest_points'),
+        None,
+        'frontCrestPoints',
+        min_count=2,
+    )
+    if err_msg:
+        return None, (jsonify({"error": err_msg}), 400)
+
+    front_floor_points, err_msg = _parse_optional_json_points(
+        _get_payload_value(payload, 'frontFloorPoints', 'front_floor_points'),
+        None,
+        'frontFloorPoints',
+        min_count=2,
+    )
+    if err_msg:
+        return None, (jsonify({"error": err_msg}), 400)
+
+    cv_cfg, err_msg = _parse_cv_config(payload)
+    if err_msg:
+        return None, (jsonify({"error": err_msg}), 400)
+
     include_render = _parse_bool_flag(
         _get_payload_value(payload, 'includeRender', 'include_render', 'render_3d_png'),
         default=False,
@@ -708,6 +850,11 @@ def _run_pipeline_on_bytes(top_raw_bytes, front_raw_bytes, payload=None, top_nam
         homography_corners_top=homo_corners,
         wall_ref_points_front=wall_ref_pts,
         render_3d_png=include_render,
+        cv_config=cv_cfg,
+        top_pile_polygon=top_pile_polygon,
+        top_height_pins=top_height_pins,
+        front_crest_points=front_crest_points,
+        front_floor_points=front_floor_points,
     )
     elapsed = time.time() - start_time
 
@@ -760,6 +907,7 @@ def _run_pipeline_on_bytes(top_raw_bytes, front_raw_bytes, payload=None, top_nam
         "layers": pipeline_result.get("layers", []),
         "grid_shape": grid_shape,
         "calibration_metrics": cal_metrics,
+        "edge_analysis": pipeline_result.get("edge_analysis"),
         "solar_context": solar_info,
         "vlm_analysis": vlm_info,
         "exif_metadata": exif_metadata,
@@ -1009,6 +1157,37 @@ def bay_presets_route():
             if err_msg:
                 return jsonify({"error": err_msg}), 400
 
+        homo_corners, err_msg = _parse_optional_json_points(
+            payload.get("homography_corners", payload.get("homographyCorners")),
+            4,
+            "homographyCorners",
+        )
+        if err_msg:
+            return jsonify({"error": err_msg}), 400
+        wall_ref_pts, err_msg = _parse_optional_json_points(
+            payload.get("wall_ref_points", payload.get("wallRefPoints")),
+            2,
+            "wallRefPoints",
+        )
+        if err_msg:
+            return jsonify({"error": err_msg}), 400
+        top_poly, err_msg = _parse_optional_json_points(
+            payload.get("top_pile_polygon", payload.get("topPilePolygon")),
+            None,
+            "topPilePolygon",
+            min_count=3,
+        )
+        if err_msg:
+            return jsonify({"error": err_msg}), 400
+        front_floor, err_msg = _parse_optional_json_points(
+            payload.get("front_floor_points", payload.get("frontFloorPoints")),
+            None,
+            "frontFloorPoints",
+            min_count=2,
+        )
+        if err_msg:
+            return jsonify({"error": err_msg}), 400
+
         preset_data = {
             "name": name,
             "calibration_mode": cal_mode or "bay_dimensions",
@@ -1017,8 +1196,10 @@ def bay_presets_route():
             "wall_height_m": wall_height_m,
             "scale_factor": scale_factor_val,
             "bay_azimuth_deg": azimuth_val,
-            "homography_corners": payload.get("homography_corners", payload.get("homographyCorners")),
-            "wall_ref_points": payload.get("wall_ref_points", payload.get("wallRefPoints")),
+            "homography_corners": homo_corners,
+            "wall_ref_points": wall_ref_pts,
+            "top_pile_polygon": top_poly,
+            "front_floor_points": front_floor,
         }
         saved = db_store.save_bay_preset(DB_PATH, preset_data)
         return jsonify({"message": f"Saved preset '{saved['name']}'.", "preset": saved}), 201

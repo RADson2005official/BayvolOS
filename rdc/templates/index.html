@@ -23,18 +23,21 @@
                 <span id="loadStatus" class="load-status-pill">Select top and front view images.</span>
             </div>
         </div>
-        <div class="upload-bar">
-            <div class="control-field">
+        <div id="uploadDropBar" class="upload-bar upload-drop-zone" aria-label="Image Upload and Drag-and-Drop Zone">
+            <div id="topDropZone" class="control-field upload-drop-slot">
                 <label for="topImageFile">Top View Image:</label>
                 <input type="file" id="topImageFile" name="topImageFile" accept="image/*">
+                <span class="drop-slot-hint">Drag &amp; drop Top photo here or browse</span>
             </div>
-            <div class="control-field">
+            <div id="frontDropZone" class="control-field upload-drop-slot">
                 <label for="frontImageFile">Front View Image:</label>
                 <input type="file" id="frontImageFile" name="frontImageFile" accept="image/*">
+                <span class="drop-slot-hint">Drag &amp; drop Front photo here or browse</span>
             </div>
             <div class="control-action">
                 <button id="processUploadedBtn" class="btn-primary" disabled title="Extracts EXIF metadata from originals, optimizes large images (&gt;1600 px) client-side, and runs 3D reconstruction">Upload and Process</button>
             </div>
+            <p class="config-hint upload-drop-hint">Tip: Drop 1 or 2 photos onto this bar, onto Top/Front previews, or paste (Ctrl+V). Files &gt;4.2 MB parse EXIF locally before &le;1600 px JPEG upload resize.</p>
         </div>
 
         <div class="config-panels-grid">
@@ -172,32 +175,66 @@
                 <button id="nextBtn" disabled>Next &gt;</button>
             </div>
             <div class="image-display">
-                <div id="topView" class="preview-card">
+                <div id="topView" class="preview-card preview-drop-zone">
                     <div class="preview-card-head">
                         <h3>Top View</h3>
-                        <span id="topCornersBadge" class="calib-badge">0/4 corners</span>
+                        <div class="preview-head-actions">
+                            <span id="topAnnotBadge" class="calib-badge">0/4 bay · 0 poly · 0 pins</span>
+                            <button type="button" id="inspectTopImgBtn" class="btn-mini-link" disabled title="Inspect Top View fullscreen">Inspect</button>
+                        </div>
                     </div>
                     <div class="preview-img-wrap">
-                        <img id="topImage" src="" alt="Top View Image">
-                        <canvas id="topOverlayCanvas" class="calib-overlay-canvas"></canvas>
+                        <div class="preview-canvas-stage">
+                            <img id="topImage" src="" alt="Top View Image">
+                            <canvas id="topOverlayCanvas" class="calib-overlay-canvas"></canvas>
+                        </div>
+                        <span class="drop-zone-overlay-label">Drop Top View Image</span>
+                    </div>
+                    <div class="calib-modes-bar" role="group" aria-label="Top View Annotation Modes">
+                        <button type="button" id="topModeCornersBtn" class="calib-mode-btn" disabled title="Click 4 bay corners for perspective rectification">Bay Corners (4)</button>
+                        <button type="button" id="topModePolygonBtn" class="calib-mode-btn" disabled title="Trace stockpile sand footprint polygon (3+ points)">Sand Polygon (N)</button>
+                        <button type="button" id="topModePinsBtn" class="calib-mode-btn" disabled title="Place known elevation height pin(s) on pile">Height Pin (N)</button>
+                    </div>
+                    <div class="calib-pin-row">
+                        <label for="topPinHeightInput">Pin H (m):</label>
+                        <input type="number" id="topPinHeightInput" value="2.5" step="0.1" min="0.05" max="30.0" title="Known elevation (m) for newly clicked Height Pin">
+                        <span id="topModeHint" class="calib-mode-hint">Drag vertices to move · Right-click vertex to remove</span>
                     </div>
                     <div class="calib-click-bar">
-                        <button type="button" id="calTopCornersBtn" class="btn-secondary btn-sm" disabled>Calibrate 4 Bay Corners</button>
-                        <button type="button" id="clearTopCornersBtn" class="btn-mini-link" disabled>Clear</button>
+                        <button type="button" id="topUndoBtn" class="btn-mini-link" disabled>Undo Pt</button>
+                        <button type="button" id="topDoneBtn" class="btn-mini-link" disabled>Done</button>
+                        <button type="button" id="topClearModeBtn" class="btn-mini-link" disabled>Clear Mode</button>
+                        <button type="button" id="topClearAllBtn" class="btn-mini-link" disabled>Clear All</button>
                     </div>
                 </div>
-                <div id="frontView" class="preview-card">
+                <div id="frontView" class="preview-card preview-drop-zone">
                     <div class="preview-card-head">
                         <h3>Front View</h3>
-                        <span id="frontWallBadge" class="calib-badge">0/2 wall pts</span>
+                        <div class="preview-head-actions">
+                            <span id="frontAnnotBadge" class="calib-badge">0/2 wall · 0 crest · 0 floor</span>
+                            <button type="button" id="inspectFrontImgBtn" class="btn-mini-link" disabled title="Inspect Front View fullscreen">Inspect</button>
+                        </div>
                     </div>
                     <div class="preview-img-wrap">
-                        <img id="frontImage" src="" alt="Front View Image">
-                        <canvas id="frontOverlayCanvas" class="calib-overlay-canvas"></canvas>
+                        <div class="preview-canvas-stage">
+                            <img id="frontImage" src="" alt="Front View Image">
+                            <canvas id="frontOverlayCanvas" class="calib-overlay-canvas"></canvas>
+                        </div>
+                        <span class="drop-zone-overlay-label">Drop Front View Image</span>
+                    </div>
+                    <div class="calib-modes-bar" role="group" aria-label="Front View Annotation Modes">
+                        <button type="button" id="frontModeWallBtn" class="calib-mode-btn" disabled title="Click 2 points along retaining wall height">Wall Height (2)</button>
+                        <button type="button" id="frontModeCrestBtn" class="calib-mode-btn" disabled title="Trace upper sand ridge crest across Front View (2+ points)">Crest Trace (N)</button>
+                        <button type="button" id="frontModeFloorBtn" class="calib-mode-btn" disabled title="Trace concrete bay floor / pile toe baseline (2+ points)">Floor Line (N)</button>
+                    </div>
+                    <div class="calib-pin-row">
+                        <span id="frontModeHint" class="calib-mode-hint">Drag vertices to move · Right-click vertex to remove</span>
                     </div>
                     <div class="calib-click-bar">
-                        <button type="button" id="calFrontWallBtn" class="btn-secondary btn-sm" disabled>Calibrate Wall Height</button>
-                        <button type="button" id="clearFrontWallBtn" class="btn-mini-link" disabled>Clear</button>
+                        <button type="button" id="frontUndoBtn" class="btn-mini-link" disabled>Undo Pt</button>
+                        <button type="button" id="frontDoneBtn" class="btn-mini-link" disabled>Done</button>
+                        <button type="button" id="frontClearModeBtn" class="btn-mini-link" disabled>Clear Mode</button>
+                        <button type="button" id="frontClearAllBtn" class="btn-mini-link" disabled>Clear All</button>
                     </div>
                 </div>
             </div>
@@ -233,6 +270,29 @@
                 {% else %}
                 <p class="muted-note"><small>(Enhanced pipeline modules not available)</small></p>
                 {% endif %}
+                <div class="edge-tuning-box" aria-label="Edge and Threshold Tuning">
+                    <div class="edge-tuning-head">
+                        <h4>Edge &amp; Threshold Tuning (Canny + Otsu)</h4>
+                        <button type="button" id="resetEdgeTuningBtn" class="btn-mini-link" title="Reset Otsu bias to 0 and Canny scale to 1.0">Auto</button>
+                    </div>
+                    <div class="edge-tuning-grid">
+                        <div class="edge-slider-field">
+                            <div class="edge-slider-label">
+                                <label for="otsuBias">Otsu Threshold Bias:</label>
+                                <span id="otsuBiasVal" class="edge-val-pill">0</span>
+                            </div>
+                            <input type="range" id="otsuBias" name="otsuBias" min="-40" max="40" step="1" value="0">
+                        </div>
+                        <div class="edge-slider-field">
+                            <div class="edge-slider-label">
+                                <label for="cannyScale">Canny Sensitivity Scale:</label>
+                                <span id="cannyScaleVal" class="edge-val-pill">1.0&times;</span>
+                            </div>
+                            <input type="range" id="cannyScale" name="cannyScale" min="0.5" max="2.0" step="0.1" value="1.0">
+                        </div>
+                    </div>
+                    <p class="config-hint">Shifts automatic Otsu sand thresholding (-40..+40) and scales auto-derived Canny edge bounds (0.5&times;..2.0&times;) in Stage 4.</p>
+                </div>
             </div>
             <div id="synthetic-controls">
                 <h3>Synthetic Data</h3>
@@ -348,6 +408,27 @@
                     <p id="vlmReasoningText" class="vlm-reasoning">&mdash;</p>
                     <p id="vlmFallbackNote" class="vlm-fallback-note" style="display: none;"></p>
                 </div>
+
+                <div id="edge-summary-card" class="insight-card" style="display: none;">
+                    <div class="insight-card-head">
+                        <h3>Canny Edges, Otsu Threshold &amp; Annotations</h3>
+                        <span id="edgeTuningBadge" class="insight-badge badge-blue">Otsu Bias 0 · Canny 1.0&times;</span>
+                    </div>
+                    <div class="insight-metrics-grid">
+                        <div class="metric-box">
+                            <span class="metric-label">Top View (Otsu &amp; Canny)</span>
+                            <strong id="edgeTopSummary" class="metric-val">&mdash;</strong>
+                        </div>
+                        <div class="metric-box">
+                            <span class="metric-label">Front View (Otsu &amp; Canny)</span>
+                            <strong id="edgeFrontSummary" class="metric-val">&mdash;</strong>
+                        </div>
+                    </div>
+                    <div class="insight-foot-line">
+                        <span class="foot-label">Annotations:</span>
+                        <span id="edgeAnnotSummary" class="foot-text">Automatic CV/VLM boundaries</span>
+                    </div>
+                </div>
             </div>
 
             <div class="results-header-row">
@@ -403,6 +484,7 @@
             <div class="pipeline-header-left">
                 <h2>Processing Pipeline Layers</h2>
                 <span id="pipelineLayerCount" class="pipeline-badge">0 layers</span>
+                <span id="pipelineEdgeBadge" class="pipeline-badge pipeline-edge-badge" style="display: none;"></span>
             </div>
             <div id="pipeline-mode-toggle" class="pipeline-mode-toggle" role="group" aria-label="Pipeline View Mode" style="display: none;">
                 <button type="button" id="pipelineSingleModeBtn" class="pipeline-mode-btn active" aria-pressed="true">Single-Stage Inspector</button>
@@ -411,7 +493,7 @@
         </div>
 
         <div id="pipeline-empty" class="pipeline-empty">
-            Upload and process Top View and Front View images to inspect the 6-stage visual pipeline flow (Original, VLM / Semantic Class Map, Solar-Aware Shadow &amp; Shed Compensation, Wave-Ridge &amp; Sun-Slope Gradient, Calibrated Bay &amp; Crest Overlay, 2D Elevation Heatmap).
+            Upload and process Top View and Front View images to inspect the 7-stage visual pipeline flow (Original, VLM / Semantic Class Map, Solar-Aware Shadow &amp; Shed Compensation, Canny Edges &amp; Otsu Sand Threshold, Wave-Ridge &amp; Sun-Slope Gradient, Calibrated Bay &amp; Crest Overlay, 2D Elevation Heatmap).
         </div>
 
         <div id="pipeline-content" class="pipeline-content" style="display: none;">

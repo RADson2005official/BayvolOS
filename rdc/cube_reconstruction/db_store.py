@@ -112,6 +112,16 @@ def _opt_float(value: Any) -> float | None:
     return num if math.isfinite(num) else None
 
 
+def _safe_json_loads(raw_json: str | None) -> Any:
+    """Safely parse optional JSON string, returning None if empty or invalid."""
+    if not raw_json:
+        return None
+    try:
+        return json.loads(raw_json)
+    except Exception:
+        return None
+
+
 @contextmanager
 def _connect(db_path: str | Path):
     """Open a thread-safe SQLite connection, commit/rollback, and always close it."""
@@ -146,10 +156,22 @@ def init_db(db_path: str | Path) -> None:
                 bay_azimuth_deg REAL DEFAULT 0.0,
                 homography_corners_json TEXT,
                 wall_ref_points_json TEXT,
+                top_pile_polygon_json TEXT,
+                front_floor_points_json TEXT,
                 updated_at TEXT NOT NULL
             )
             """
         )
+        existing_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(bay_presets)").fetchall()
+        }
+        for col_name in ("top_pile_polygon_json", "front_floor_points_json"):
+            if col_name not in existing_cols:
+                try:
+                    conn.execute(f"ALTER TABLE bay_presets ADD COLUMN {col_name} TEXT")
+                except sqlite3.OperationalError as exc:
+                    if "readonly" not in str(exc).lower():
+                        raise
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS measurement_history (
@@ -177,18 +199,7 @@ def init_db(db_path: str | Path) -> None:
 
 def _row_to_preset(row: sqlite3.Row) -> dict[str, Any]:
     """Convert a SQLite bay_presets row into a JSON-serializable dict."""
-    homography = None
-    if row["homography_corners_json"]:
-        try:
-            homography = json.loads(row["homography_corners_json"])
-        except Exception:
-            homography = None
-    wall_ref = None
-    if row["wall_ref_points_json"]:
-        try:
-            wall_ref = json.loads(row["wall_ref_points_json"])
-        except Exception:
-            wall_ref = None
+    row_keys = set(row.keys())
     return {
         "id": int(row["id"]),
         "name": row["name"],
@@ -198,8 +209,10 @@ def _row_to_preset(row: sqlite3.Row) -> dict[str, Any]:
         "wall_height_m": row["wall_height_m"],
         "scale_factor": row["scale_factor"],
         "bay_azimuth_deg": row["bay_azimuth_deg"],
-        "homography_corners": homography,
-        "wall_ref_points": wall_ref,
+        "homography_corners": _safe_json_loads(row["homography_corners_json"]),
+        "wall_ref_points": _safe_json_loads(row["wall_ref_points_json"]),
+        "top_pile_polygon": _safe_json_loads(row["top_pile_polygon_json"]) if "top_pile_polygon_json" in row_keys else None,
+        "front_floor_points": _safe_json_loads(row["front_floor_points_json"]) if "front_floor_points_json" in row_keys else None,
         "updated_at": row["updated_at"],
     }
 
@@ -208,17 +221,17 @@ def _dynamo_item_to_preset(item: dict[str, Any]) -> dict[str, Any]:
     """Convert a DynamoDB preset item into the canonical API preset dict."""
     clean = _from_dynamo_value(item)
     homography = clean.get("homography_corners")
-    if homography is None and clean.get("homography_corners_json"):
-        try:
-            homography = json.loads(clean["homography_corners_json"])
-        except Exception:
-            homography = None
+    if homography is None:
+        homography = _safe_json_loads(clean.get("homography_corners_json"))
     wall_ref = clean.get("wall_ref_points")
-    if wall_ref is None and clean.get("wall_ref_points_json"):
-        try:
-            wall_ref = json.loads(clean["wall_ref_points_json"])
-        except Exception:
-            wall_ref = None
+    if wall_ref is None:
+        wall_ref = _safe_json_loads(clean.get("wall_ref_points_json"))
+    top_poly = clean.get("top_pile_polygon")
+    if top_poly is None:
+        top_poly = _safe_json_loads(clean.get("top_pile_polygon_json"))
+    front_floor = clean.get("front_floor_points")
+    if front_floor is None:
+        front_floor = _safe_json_loads(clean.get("front_floor_points_json"))
     raw_id = clean.get("id")
     return {
         "id": raw_id if raw_id is not None else clean.get("name"),
@@ -231,6 +244,8 @@ def _dynamo_item_to_preset(item: dict[str, Any]) -> dict[str, Any]:
         "bay_azimuth_deg": _opt_float(clean.get("bay_azimuth_deg")),
         "homography_corners": homography,
         "wall_ref_points": wall_ref,
+        "top_pile_polygon": top_poly,
+        "front_floor_points": front_floor,
         "updated_at": clean.get("updated_at"),
     }
 
@@ -287,6 +302,8 @@ def save_bay_preset(db_path: str | Path, preset: dict[str, Any]) -> dict[str, An
     az = preset.get("bay_azimuth_deg", 0.0)
     homo = preset.get("homography_corners")
     wall_ref = preset.get("wall_ref_points")
+    top_poly = preset.get("top_pile_polygon")
+    front_floor = preset.get("front_floor_points")
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     if get_dynamodb_table_name():
@@ -306,6 +323,8 @@ def save_bay_preset(db_path: str | Path, preset: dict[str, Any]) -> dict[str, An
             "bay_azimuth_deg": _to_dynamo_value(az),
             "homography_corners": _to_dynamo_value(homo),
             "wall_ref_points": _to_dynamo_value(wall_ref),
+            "top_pile_polygon": _to_dynamo_value(top_poly),
+            "front_floor_points": _to_dynamo_value(front_floor),
             "updated_at": now_iso,
         }
         table.put_item(Item=item)
@@ -314,14 +333,17 @@ def save_bay_preset(db_path: str | Path, preset: dict[str, Any]) -> dict[str, An
     init_db(db_path)
     homo_json = json.dumps(homo) if homo is not None else None
     wall_json = json.dumps(wall_ref) if wall_ref is not None else None
+    poly_json = json.dumps(top_poly) if top_poly is not None else None
+    floor_json = json.dumps(front_floor) if front_floor is not None else None
 
     with _connect(db_path) as conn:
         conn.execute(
             """
             INSERT INTO bay_presets (
                 name, calibration_mode, bay_width_m, bay_length_m, wall_height_m,
-                scale_factor, bay_azimuth_deg, homography_corners_json, wall_ref_points_json, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                scale_factor, bay_azimuth_deg, homography_corners_json, wall_ref_points_json,
+                top_pile_polygon_json, front_floor_points_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(name) DO UPDATE SET
                 calibration_mode = excluded.calibration_mode,
                 bay_width_m = excluded.bay_width_m,
@@ -331,9 +353,11 @@ def save_bay_preset(db_path: str | Path, preset: dict[str, Any]) -> dict[str, An
                 bay_azimuth_deg = excluded.bay_azimuth_deg,
                 homography_corners_json = excluded.homography_corners_json,
                 wall_ref_points_json = excluded.wall_ref_points_json,
+                top_pile_polygon_json = excluded.top_pile_polygon_json,
+                front_floor_points_json = excluded.front_floor_points_json,
                 updated_at = excluded.updated_at
             """,
-            (name, cal_mode, bay_w, bay_l, wall_h, sf, az, homo_json, wall_json, now_iso),
+            (name, cal_mode, bay_w, bay_l, wall_h, sf, az, homo_json, wall_json, poly_json, floor_json, now_iso),
         )
         conn.commit()
         row = conn.execute("SELECT * FROM bay_presets WHERE name = ?", (name,)).fetchone()

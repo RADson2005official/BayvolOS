@@ -1,4 +1,4 @@
-"""Surface-based 3D pile reconstruction, VLM/solar fusion, and 6-stage CV pipeline.
+"""Surface-based 3D pile reconstruction, VLM/solar fusion, and 7-stage CV pipeline.
 
 Processes top-view and front-view images of sand/aggregate piles inside rectangular
 construction shed bays (or open stockpiles):
@@ -7,14 +7,16 @@ construction shed bays (or open stockpiles):
 2. Runs VLM / semantic CV scene analysis (``vlm_analyzer``) to explicitly separate
    sand/aggregate, cast shadows, concrete retaining walls/floor, and shed trusses/sky.
 3. Compensates hard diagonal shed shadows via solar-aware bilateral Retinex + CLAHE.
-4. Extracts multi-scale wave-ridge crests, Sobel gradient energy, and directional
+4. Computes valid-region bilateral Otsu sand thresholding and adaptive Canny edges
+   (``_compute_sand_otsu_and_canny``) for clean stockpile boundary and wave isolation.
+5. Extracts multi-scale wave-ridge crests, Sobel gradient energy, and directional
    shape-from-shading height undulations (``estimate_shading_height_delta``).
-5. Calibrates real metric 3D bay coordinates ``(X, Y, Z)`` using ``bay_width_m`` x
-   ``bay_length_m`` (or calibrated ``scale_factor``), Front-view width matching
-   (``front_px_to_m = bay_width_m / front_bay_width_px``), optional ``wall_height_m``
-   constraints, and camera-perspective / angle-of-repose bounds (preventing 35m spires).
-6. Produces 6 visual inspection stages, a true 1:1:1 metric-proportioned 3D surface
-   plot, a 40x40 ``surface_mesh``, and JSON-safe calibration, solar, and VLM summaries.
+6. Calibrates real metric 3D bay coordinates ``(X, Y, Z)`` using ``bay_width_m`` x
+   ``bay_length_m`` (or calibrated ``scale_factor``), Front-view width matching,
+   optional ``wall_height_m`` / wall points, 4-corner homography, N-point polygon /
+   height-pin / front-crest / floor-line annotations, and perspective/repose bounds.
+7. Produces 7 WebP/JPEG inspection stages, an optional 1:1:1 metric-proportioned 3D
+   surface PNG, a 40x40 ``surface_mesh``, and JSON-safe telemetry summaries.
 """
 
 from __future__ import annotations
@@ -538,6 +540,117 @@ def _apply_shadow_and_shed_compensation(
     return comp_bgr, l_clahe, stage_vis_u8
 
 
+def _parse_cv_config(cv_config: dict[str, Any] | None) -> dict[str, Any]:
+    """Parse optional Otsu bias and Canny scale parameters with safe clamps."""
+    cfg = cv_config if isinstance(cv_config, dict) else {}
+    raw_bias = _parse_finite_float(_get_first(cfg, "otsu_bias", "otsuBias"))
+    otsu_bias = int(round(max(-50.0, min(50.0, raw_bias)))) if raw_bias is not None else 0
+    raw_scale = _parse_pos_float(_get_first(cfg, "canny_scale", "cannyScale"))
+    canny_scale = float(max(0.3, min(2.5, raw_scale))) if raw_scale is not None else 1.0
+    return {"otsu_bias": otsu_bias, "canny_scale": round(canny_scale, 3)}
+
+
+def _compute_sand_otsu_and_canny(
+    proc_bgr: np.ndarray,
+    comp_bgr: np.ndarray,
+    shed_mask: np.ndarray,
+    shadow_mask: np.ndarray | None = None,
+    is_front: bool = False,
+    otsu_bias: int = 0,
+    canny_scale: float = 1.0,
+) -> dict[str, Any]:
+    """Compute non-shed Otsu sand mask, adaptive Canny edges, and Stage 4 visualization."""
+    h, w = proc_bgr.shape[:2]
+    shed_bool = (shed_mask > 0.5) if shed_mask.dtype.kind == "f" else (shed_mask > 0)
+    valid = ~shed_bool
+    if np.count_nonzero(valid) < 64:
+        valid = np.ones((h, w), dtype=bool)
+
+    if comp_bgr.ndim == 3:
+        lab_c = cv2.cvtColor(comp_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        # Blend shadow-compensated luminance with warm aggregate b*-chroma contrast so
+        # Retinex luminance flattening does not erase sand-vs-concrete floor separation.
+        l_u8 = np.clip(lab_c[:, :, 0] * 0.72 + (lab_c[:, :, 2] - 128.0) * 1.15 + 35.0, 0.0, 255.0).astype(np.uint8)
+    else:
+        l_u8 = np.clip(comp_bgr, 0, 255).astype(np.uint8)
+
+    # Bilateral filtering preserves macro pile boundaries & ridges while smoothing sand grain speckle.
+    l_bilat = cv2.bilateralFilter(l_u8, d=9, sigmaColor=32.0, sigmaSpace=10.0)
+
+    valid_vals = l_bilat[valid].reshape(-1, 1)
+    otsu_raw, _ = cv2.threshold(valid_vals, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    otsu_thresh = int(round(max(8.0, min(248.0, float(otsu_raw) + float(otsu_bias)))))
+
+    otsu_bin = ((l_bilat >= otsu_thresh) & valid).astype(np.uint8) * 255
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    otsu_mask = cv2.morphologyEx(otsu_bin, cv2.MORPH_CLOSE, k_close)
+    otsu_mask = cv2.morphologyEx(otsu_mask, cv2.MORPH_OPEN, k_open)
+    otsu_mask[shed_bool] = 0
+
+    eff_scale = max(0.3, min(2.5, float(canny_scale)))
+    canny_low = max(10, int(round(0.45 * float(otsu_thresh) * eff_scale)))
+    canny_high = max(canny_low + 20, min(250, int(round(1.05 * float(otsu_thresh) * eff_scale))))
+    canny_edges = cv2.Canny(l_bilat, canny_low, canny_high)
+    canny_edges[shed_bool] = 0
+
+    valid_px = float(max(int(np.count_nonzero(valid)), 1))
+    sand_pct = 100.0 * float(np.count_nonzero(otsu_mask > 0)) / valid_px
+    edge_pct = 100.0 * float(np.count_nonzero(canny_edges > 0)) / valid_px
+
+    # Render Stage 4 diagnostic visualization
+    edge_vis = (proc_bgr.astype(np.float32) * 0.42).astype(np.uint8)
+    if np.any(shed_bool):
+        edge_vis[shed_bool] = (proc_bgr[shed_bool].astype(np.float32) * 0.22).astype(np.uint8)
+
+    sand_sel = otsu_mask > 0
+    if np.any(sand_sel):
+        overlay_tint = np.array([45.0, 200.0, 125.0], dtype=np.float32)
+        edge_vis[sand_sel] = np.clip(
+            edge_vis[sand_sel].astype(np.float32) * 0.64 + overlay_tint * 0.36, 0, 255
+        ).astype(np.uint8)
+        otsu_cnts, _ = cv2.findContours(otsu_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(edge_vis, otsu_cnts, -1, (255, 235, 35), 2, cv2.LINE_AA)
+
+    if shadow_mask is not None:
+        shd_u8 = _resize_mask_to(shadow_mask, (h, w))
+        if np.count_nonzero(shd_u8) > int(0.008 * h * w):
+            shd_cnts, _ = cv2.findContours(shd_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(edge_vis, shd_cnts, -1, (210, 110, 240), 1, cv2.LINE_AA)
+
+    if np.any(canny_edges > 0):
+        # Lightly thicken 1px Canny edges so they remain crisp in 520px WebP previews.
+        edge_draw = cv2.dilate(canny_edges, np.ones((2, 2), np.uint8), iterations=1)
+        edge_vis[edge_draw > 0] = (0, 165, 255)
+
+    banner_h = max(26, int(0.055 * h))
+    cv2.rectangle(edge_vis, (0, 0), (w, banner_h), (18, 22, 28), -1)
+    view_tag = "Front" if is_front else "Top"
+    hdr_txt = f"{view_tag} | Otsu T={otsu_thresh}, Canny=[{canny_low},{canny_high}], Sand={sand_pct:.1f}%, Edge={edge_pct:.1f}%"
+    font_s = max(0.34, min(0.50, w / 1350.0))
+    cv2.putText(
+        edge_vis,
+        hdr_txt,
+        (8, int(0.70 * banner_h)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        font_s,
+        (240, 248, 255),
+        1,
+        cv2.LINE_AA,
+    )
+
+    return {
+        "otsu_mask": otsu_mask,
+        "canny_edges": canny_edges,
+        "edge_vis": edge_vis,
+        "otsu_threshold": int(otsu_thresh),
+        "canny_low": int(canny_low),
+        "canny_high": int(canny_high),
+        "otsu_sand_pct": round(float(sand_pct), 2),
+        "edge_density_pct": round(float(edge_pct), 2),
+    }
+
+
 def _compute_wave_ridge_and_gradient(
     l_chan: np.ndarray,
     shed_suppress: np.ndarray,
@@ -685,6 +798,9 @@ def _segment_top_bay_and_pile(
     vlm_sand_mask: np.ndarray | None = None,
     vlm_shadow_mask: np.ndarray | None = None,
     vlm_bbox: list[float] | None = None,
+    otsu_mask: np.ndarray | None = None,
+    canny_edges: np.ndarray | None = None,
+    cv_cfg: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, tuple[int, int, int, int], np.ndarray, bool]:
     """Segment the top-view interior sand/pile mask and fit a rectangular bay footprint."""
     h, w = top_comp.shape[:2]
@@ -766,6 +882,22 @@ def _segment_top_bay_and_pile(
         vlm_fg_blur = cv2.GaussianBlur(vlm_fg, (9, 9), 0)
         fg_score = 0.72 * fg_score + 0.28 * vlm_fg_blur
 
+    # Auxiliary Otsu / Canny boundary cues (helpful when unambiguous or explicitly tuned)
+    if otsu_mask is not None and otsu_mask.shape[:2] == (h, w):
+        otsu_bin = otsu_mask > 0
+        c_cov = float(np.mean(otsu_bin[center_valid]))
+        b_cov = float(np.mean(otsu_bin[border_valid]))
+        tot_cov = float(np.mean(otsu_bin[shed_top < 0.5])) if np.any(shed_top < 0.5) else float(np.mean(otsu_bin))
+        has_custom_cv = bool(cv_cfg and (cv_cfg.get("otsu_bias", 0) != 0 or abs(cv_cfg.get("canny_scale", 1.0) - 1.0) > 1e-3))
+        if (0.12 <= tot_cov <= 0.78) and ((c_cov > b_cov + 0.15) or has_custom_cv):
+            otsu_fg = otsu_bin if c_cov >= b_cov else ((~otsu_bin) & (shed_top < 0.5))
+            otsu_blur = cv2.GaussianBlur(otsu_fg.astype(np.float32), (9, 9), 0)
+            w_otsu = 0.14 if has_custom_cv else 0.06
+            fg_score = (1.0 - w_otsu) * fg_score + w_otsu * otsu_blur
+    if canny_edges is not None and canny_edges.shape[:2] == (h, w) and cv_cfg and abs(cv_cfg.get("canny_scale", 1.0) - 1.0) > 1e-3:
+        edge_wall = cv2.GaussianBlur((canny_edges > 0).astype(np.float32), (5, 5), 0)
+        fg_score = fg_score * (1.0 - 0.10 * edge_wall)
+
     fg_score *= 1.0 - 0.88 * shed_top
     fg_blur = cv2.GaussianBlur(fg_score.astype(np.float32), (7, 7), 0)
 
@@ -821,6 +953,9 @@ def _segment_front_pile_and_crest(
     vlm_sand_mask: np.ndarray | None = None,
     vlm_shadow_mask: np.ndarray | None = None,
     vlm_bbox: list[float] | None = None,
+    otsu_mask: np.ndarray | None = None,
+    canny_edges: np.ndarray | None = None,
+    cv_cfg: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, tuple[int, int], bool]:
     """Segment the front-view pile/bed and extract upper wave crest profile z(x)."""
     h, w = front_comp.shape[:2]
@@ -891,6 +1026,21 @@ def _segment_front_pile_and_crest(
         vlm_fg = (v_sand | (v_shd & in_v_box)).astype(np.float32)
         vlm_fg_blur = cv2.GaussianBlur(vlm_fg, (9, 9), 0)
         fg_score = 0.70 * fg_score + 0.30 * vlm_fg_blur
+
+    if otsu_mask is not None and otsu_mask.shape[:2] == (h, w):
+        otsu_bin = otsu_mask > 0
+        c_cov = float(np.mean(otsu_bin[core_valid]))
+        top_cov = float(np.mean(otsu_bin[: max(4, int(0.15 * h)), :]))
+        tot_cov = float(np.mean(otsu_bin[shed_front < 0.5])) if np.any(shed_front < 0.5) else float(np.mean(otsu_bin))
+        has_custom_cv = bool(cv_cfg and (cv_cfg.get("otsu_bias", 0) != 0 or abs(cv_cfg.get("canny_scale", 1.0) - 1.0) > 1e-3))
+        if (0.12 <= tot_cov <= 0.78) and ((c_cov > top_cov + 0.15) or has_custom_cv):
+            otsu_fg = otsu_bin if c_cov >= top_cov else ((~otsu_bin) & (shed_front < 0.5))
+            otsu_blur = cv2.GaussianBlur(otsu_fg.astype(np.float32), (9, 9), 0)
+            w_otsu = 0.14 if has_custom_cv else 0.06
+            fg_score = (1.0 - w_otsu) * fg_score + w_otsu * otsu_blur
+    if canny_edges is not None and canny_edges.shape[:2] == (h, w) and cv_cfg and abs(cv_cfg.get("canny_scale", 1.0) - 1.0) > 1e-3:
+        edge_wall = cv2.GaussianBlur((canny_edges > 0).astype(np.float32), (5, 5), 0)
+        fg_score = fg_score * (1.0 - 0.10 * edge_wall)
 
     fg_score *= 1.0 - 0.92 * shed_front
     if x_wl > 0:
@@ -969,23 +1119,23 @@ def _segment_front_pile_and_crest(
     return front_mask, h_smooth.astype(np.float32), y_top_curve.astype(np.float32), y_base, x_span, core_is_granular
 
 
-def _order_quad_points(pts: np.ndarray) -> np.ndarray:
-    """Order 4 (x, y) points consistently as [top-left, top-right, bottom-right, bottom-left]."""
-    s = pts.sum(axis=1)
-    diff = np.diff(pts, axis=1).reshape(-1)
-    tl = pts[int(np.argmin(s))]
-    br = pts[int(np.argmax(s))]
-    tr = pts[int(np.argmin(diff))]
-    bl = pts[int(np.argmax(diff))]
-    return np.array([tl, tr, br, bl], dtype=np.float32)
-
-
-def _parse_homography_corners(raw_corners: Any, w_img: int, h_img: int) -> np.ndarray | None:
-    """Parse 4 Top-View corner points (normalized 0..1 or pixels) into pixel coords (4, 2)."""
-    if not isinstance(raw_corners, (list, tuple)) or len(raw_corners) != 4:
+def _extract_xy_points(
+    raw_pts: Any,
+    w_ref: int,
+    h_ref: int,
+    min_pts: int = 2,
+    exact_pts: int | None = None,
+) -> np.ndarray | None:
+    """Parse normalized [0..1] or pixel coordinates into an (N, 2) float32 array."""
+    if not isinstance(raw_pts, (list, tuple)):
         return None
+    if exact_pts is not None and len(raw_pts) != exact_pts:
+        return None
+    if len(raw_pts) < min_pts:
+        return None
+
     pts: list[list[float]] = []
-    for pt in raw_corners:
+    for pt in raw_pts:
         if isinstance(pt, dict):
             xv, yv = _parse_finite_float(pt.get("x")), _parse_finite_float(pt.get("y"))
         elif isinstance(pt, (list, tuple)) and len(pt) >= 2:
@@ -999,8 +1149,27 @@ def _parse_homography_corners(raw_corners: Any, w_img: int, h_img: int) -> np.nd
     arr = np.array(pts, dtype=np.float32)
     # Treat as normalized 0..1 when all coordinates fall within [-0.05, 1.05]
     if float(np.max(arr)) <= 1.05 and float(np.min(arr)) >= -0.05:
-        arr[:, 0] *= float(w_img)
-        arr[:, 1] *= float(h_img)
+        arr[:, 0] *= float(w_ref)
+        arr[:, 1] *= float(h_ref)
+    return arr
+
+
+def _order_quad_points(pts: np.ndarray) -> np.ndarray:
+    """Order 4 (x, y) points consistently as [top-left, top-right, bottom-right, bottom-left]."""
+    s = pts.sum(axis=1)
+    diff = np.diff(pts, axis=1).reshape(-1)
+    tl = pts[int(np.argmin(s))]
+    br = pts[int(np.argmax(s))]
+    tr = pts[int(np.argmin(diff))]
+    bl = pts[int(np.argmax(diff))]
+    return np.array([tl, tr, br, bl], dtype=np.float32)
+
+
+def _parse_homography_corners(raw_corners: Any, w_img: int, h_img: int) -> np.ndarray | None:
+    """Parse 4 Top-View corner points (normalized 0..1 or pixels) into pixel coords (4, 2)."""
+    arr = _extract_xy_points(raw_corners, w_img, h_img, min_pts=4, exact_pts=4)
+    if arr is None:
+        return None
     arr[:, 0] = np.clip(arr[:, 0], 0.0, max(float(w_img - 1), 1.0))
     arr[:, 1] = np.clip(arr[:, 1], 0.0, max(float(h_img - 1), 1.0))
 
@@ -1015,8 +1184,8 @@ def _warp_top_view_homography(
     top_bgr: np.ndarray,
     corners_px: np.ndarray,
     max_dim: int = _MAX_PROC_DIM,
-) -> tuple[np.ndarray, float]:
-    """Perspective-rectify Top View bay quad into an axis-aligned rectangular view."""
+) -> tuple[np.ndarray, float, np.ndarray]:
+    """Perspective-rectify Top View bay quad into an axis-aligned view and return (warped, ratio, matrix)."""
     tl, tr, br, bl = corners_px
     w_top = float(np.linalg.norm(tr - tl))
     w_bot = float(np.linalg.norm(br - bl))
@@ -1042,29 +1211,253 @@ def _warp_top_view_homography(
         flags=cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_REPLICATE,
     )
-    return warped, float(dst_w) / raw_w
+    return warped, float(dst_w) / raw_w, mat
 
 
-def _parse_wall_ref_points(raw_pts: Any, w_img: int, h_img: int) -> dict[str, Any] | None:
-    """Parse 2 Front-View wall height points (normalized 0..1 or pixels) into pixel span."""
-    if not isinstance(raw_pts, (list, tuple)) or len(raw_pts) != 2:
-        return None
-    pts: list[list[float]] = []
-    for pt in raw_pts:
-        if isinstance(pt, dict):
-            xv, yv = _parse_finite_float(pt.get("x")), _parse_finite_float(pt.get("y"))
-        elif isinstance(pt, (list, tuple)) and len(pt) >= 2:
-            xv, yv = _parse_finite_float(pt[0]), _parse_finite_float(pt[1])
+def _map_top_points_to_proc(
+    pts_orig_px: np.ndarray,
+    orig_hw: tuple[int, int],
+    proc_hw: tuple[int, int],
+    homography_mat: np.ndarray | None,
+) -> np.ndarray:
+    """Transform Top-View original image pixel coords into processed (warped or resized) coords."""
+    if homography_mat is not None:
+        warped = cv2.perspectiveTransform(
+            pts_orig_px.reshape(-1, 1, 2).astype(np.float32),
+            homography_mat,
+        ).reshape(-1, 2)
+        return warped.astype(np.float32)
+
+    h_o, w_o = orig_hw
+    h_p, w_p = proc_hw
+    sx = float(w_p) / max(float(w_o), 1.0)
+    sy = float(h_p) / max(float(h_o), 1.0)
+    out = pts_orig_px.astype(np.float32).copy()
+    out[:, 0] *= sx
+    out[:, 1] *= sy
+    return out
+
+
+def _parse_top_pile_polygon(
+    raw_poly: Any,
+    orig_hw: tuple[int, int],
+    proc_hw: tuple[int, int],
+    homography_mat: np.ndarray | None,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Parse >=3 Top-View polygon points, warp if homography active, and rasterize binary mask."""
+    h_o, w_o = orig_hw
+    h_p, w_p = proc_hw
+    pts_orig = _extract_xy_points(raw_poly, w_o, h_o, min_pts=3)
+    if pts_orig is None:
+        return None, None
+    pts_proc = _map_top_points_to_proc(pts_orig, orig_hw, proc_hw, homography_mat)
+    if not np.all(np.isfinite(pts_proc)):
+        return None, None
+
+    mask = np.zeros((h_p, w_p), dtype=np.uint8)
+    poly_int = np.round(pts_proc).astype(np.int32).reshape(-1, 1, 2)
+    cv2.fillPoly(mask, [poly_int], 255)
+    if np.count_nonzero(mask) < 16:
+        return None, None
+    return pts_proc, mask
+
+
+def _parse_top_height_pins(
+    raw_pins: Any,
+    orig_hw: tuple[int, int],
+    proc_hw: tuple[int, int],
+    homography_mat: np.ndarray | None,
+) -> list[dict[str, float]]:
+    """Parse >=1 Top-View height pins {x, y, height_m} and map to processed coordinates."""
+    if not isinstance(raw_pins, (list, tuple)) or len(raw_pins) == 0:
+        return []
+    h_o, w_o = orig_hw
+    h_p, w_p = proc_hw
+
+    coords: list[list[float]] = []
+    heights: list[float] = []
+    for item in raw_pins:
+        if isinstance(item, dict):
+            xv = _parse_finite_float(item.get("x"))
+            yv = _parse_finite_float(item.get("y"))
+            hv = _parse_pos_float(_get_first(item, "height_m", "height", "z_m", "z"))
+        elif isinstance(item, (list, tuple)) and len(item) >= 3:
+            xv = _parse_finite_float(item[0])
+            yv = _parse_finite_float(item[1])
+            hv = _parse_pos_float(item[2])
         else:
-            return None
-        if xv is None or yv is None:
-            return None
-        pts.append([xv, yv])
+            continue
+        if xv is None or yv is None or hv is None or not (0.05 <= hv <= 25.0):
+            continue
+        coords.append([xv, yv])
+        heights.append(float(hv))
 
-    arr = np.array(pts, dtype=np.float32)
+    if not coords:
+        return []
+
+    arr = np.array(coords, dtype=np.float32)
+    # Detect normalized [0..1] strictly on (x, y) coords so height_m > 1.0 never skews detection.
     if float(np.max(arr)) <= 1.05 and float(np.min(arr)) >= -0.05:
-        arr[:, 0] *= float(w_img)
-        arr[:, 1] *= float(h_img)
+        arr[:, 0] *= float(w_o)
+        arr[:, 1] *= float(h_o)
+
+    proc_pts = _map_top_points_to_proc(arr, orig_hw, proc_hw, homography_mat)
+    resolved: list[dict[str, float]] = []
+    for (px, py), hm in zip(proc_pts, heights):
+        if not (math.isfinite(float(px)) and math.isfinite(float(py))):
+            continue
+        if -1.0 <= px <= float(w_p) and -1.0 <= py <= float(h_p):
+            resolved.append(
+                {
+                    "x": round(float(max(0.0, min(float(w_p - 1), px))), 2),
+                    "y": round(float(max(0.0, min(float(h_p - 1), py))), 2),
+                    "height_m": round(float(hm), 4),
+                }
+            )
+    return resolved
+
+
+def _parse_front_polyline_points(
+    raw_pts: Any,
+    orig_hw: tuple[int, int],
+    proc_hw: tuple[int, int],
+    min_pts: int = 2,
+) -> np.ndarray | None:
+    """Parse >=min_pts Front-View points (0..1 or orig px) into sorted unique-x proc coords."""
+    h_o, w_o = orig_hw
+    h_p, w_p = proc_hw
+    arr = _extract_xy_points(raw_pts, w_o, h_o, min_pts=min_pts)
+    if arr is None:
+        return None
+    arr[:, 0] *= float(w_p) / max(float(w_o), 1.0)
+    arr[:, 1] *= float(h_p) / max(float(h_o), 1.0)
+    arr[:, 0] = np.clip(arr[:, 0], 0.0, max(float(w_p - 1), 1.0))
+    arr[:, 1] = np.clip(arr[:, 1], 0.0, max(float(h_p - 1), 1.0))
+
+    order = np.argsort(arr[:, 0])
+    sorted_pts = arr[order]
+    dedup_x: list[float] = []
+    dedup_y: list[float] = []
+    for xv, yv in sorted_pts:
+        xf, yf = float(xv), float(yv)
+        if dedup_x and abs(xf - dedup_x[-1]) < 0.5:
+            dedup_y[-1] = 0.5 * (dedup_y[-1] + yf)
+        else:
+            dedup_x.append(xf)
+            dedup_y.append(yf)
+
+    if len(dedup_x) < min_pts or (dedup_x[-1] - dedup_x[0]) < 4.0:
+        return None
+    return np.column_stack([dedup_x, dedup_y]).astype(np.float32)
+
+
+def _apply_front_annotations(
+    front_mask: np.ndarray,
+    front_h_px: np.ndarray,
+    y_top_curve: np.ndarray,
+    y_base: int,
+    front_x_span: tuple[int, int],
+    front_crest_pts: np.ndarray | None,
+    front_floor_pts: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, tuple[int, int]]:
+    """Apply user-drawn Front crest and/or floor lines onto the Front profile cleanly."""
+    h_f, w_f = front_mask.shape[:2]
+    xs_all = np.arange(w_f, dtype=np.float32)
+
+    if front_floor_pts is not None:
+        raw_base = np.interp(xs_all, front_floor_pts[:, 0], front_floor_pts[:, 1]).astype(np.float32)
+        y_base_curve = gaussian_filter1d(raw_base, sigma=max(1.5, w_f * 0.005)).astype(np.float32)
+        y_base_curve = np.clip(y_base_curve, 0.0, float(h_f - 1))
+    else:
+        y_base_curve = np.full(w_f, float(y_base), dtype=np.float32)
+
+    if front_crest_pts is None and front_floor_pts is None:
+        return front_mask, front_h_px, y_top_curve, y_base_curve, y_base, front_x_span
+
+    out_mask = front_mask.copy()
+    if front_crest_pts is not None:
+        cx0 = int(max(0, min(w_f - 2, round(float(front_crest_pts[0, 0])))))
+        cx1 = int(max(cx0 + 2, min(w_f, round(float(front_crest_pts[-1, 0])) + 1)))
+        xs_c = np.arange(cx0, cx1, dtype=np.float32)
+        raw_crest = np.interp(xs_c, front_crest_pts[:, 0], front_crest_pts[:, 1]).astype(np.float32)
+        crest_smooth = gaussian_filter1d(raw_crest, sigma=max(1.5, w_f * 0.005)).astype(np.float32)
+        crest_smooth = np.clip(crest_smooth, 0.0, float(h_f - 1))
+
+        new_y_top = y_base_curve.copy()
+        new_y_top[cx0:cx1] = np.minimum(crest_smooth, y_base_curve[cx0:cx1])
+        new_span = (cx0, cx1)
+    else:
+        fx0, fx1 = front_x_span
+        new_y_top = y_base_curve.copy()
+        new_y_top[fx0:fx1] = np.minimum(y_top_curve[fx0:fx1], y_base_curve[fx0:fx1])
+        new_span = front_x_span
+
+    fx0, fx1 = new_span
+    new_h_px = np.zeros(w_f, dtype=np.float32)
+    new_h_px[fx0:fx1] = np.maximum(0.0, y_base_curve[fx0:fx1] - new_y_top[fx0:fx1])
+    new_y_base = int(round(float(np.median(y_base_curve[fx0:fx1] if fx1 > fx0 else y_base_curve))))
+
+    # Update binary front_mask cleanly to reflect user-traced crest/floor boundaries
+    yy_col = np.arange(h_f, dtype=np.float32)[:, None]
+    user_band = (yy_col >= new_y_top[None, :]) & (yy_col <= y_base_curve[None, :])
+    user_band[:, :fx0] = False
+    user_band[:, fx1:] = False
+    if front_crest_pts is not None:
+        out_mask = (user_band.astype(np.uint8) * 255)
+    else:
+        out_mask[yy_col > y_base_curve[None, :]] = 0
+
+    return out_mask, new_h_px.astype(np.float32), new_y_top.astype(np.float32), y_base_curve, new_y_base, new_span
+
+
+def _sample_pin_z_unit(
+    pins: list[dict[str, float]],
+    z_unit: np.ndarray,
+    bay_rect: tuple[int, int, int, int],
+) -> list[dict[str, float]]:
+    """Sample normalized surface elevation z_unit at each Top-View height pin via bilinear lookup."""
+    if not pins:
+        return []
+    ny, nx = z_unit.shape[:2]
+    bx, by, bw, bh = bay_rect
+    sampled: list[dict[str, float]] = []
+    for p in pins:
+        gx = ((p["x"] - float(bx)) / max(float(bw - 1), 1.0)) * float(nx - 1)
+        gy = ((p["y"] - float(by)) / max(float(bh - 1), 1.0)) * float(ny - 1)
+        if not (0.0 <= gx <= float(nx - 1) and 0.0 <= gy <= float(ny - 1)):
+            continue
+        x0 = int(math.floor(gx))
+        y0 = int(math.floor(gy))
+        x1 = min(nx - 1, x0 + 1)
+        y1 = min(ny - 1, y0 + 1)
+        wx = gx - float(x0)
+        wy = gy - float(y0)
+        zu = (
+            (1.0 - wx) * (1.0 - wy) * float(z_unit[y0, x0])
+            + wx * (1.0 - wy) * float(z_unit[y0, x1])
+            + (1.0 - wx) * wy * float(z_unit[y1, x0])
+            + wx * wy * float(z_unit[y1, x1])
+        )
+        sampled.append({**p, "z_unit": round(float(max(0.0, zu)), 6)})
+    return sampled
+
+
+def _parse_wall_ref_points(
+    raw_pts: Any,
+    w_img: int,
+    h_img: int,
+    w_orig: int | None = None,
+    h_orig: int | None = None,
+) -> dict[str, Any] | None:
+    """Parse 2 Front-View wall height points (normalized 0..1 or pixels) into pixel span."""
+    ref_w = w_orig if w_orig is not None else w_img
+    ref_h = h_orig if h_orig is not None else h_img
+    arr = _extract_xy_points(raw_pts, ref_w, ref_h, min_pts=2, exact_pts=2)
+    if arr is None:
+        return None
+    if w_orig is not None and h_orig is not None:
+        arr[:, 0] *= float(w_img) / max(float(w_orig), 1.0)
+        arr[:, 1] *= float(h_img) / max(float(h_orig), 1.0)
     arr[:, 0] = np.clip(arr[:, 0], 0.0, max(float(w_img - 1), 1.0))
     arr[:, 1] = np.clip(arr[:, 1], 0.0, max(float(h_img - 1), 1.0))
 
@@ -1096,6 +1489,7 @@ def _resolve_metric_calibration(
     is_granular: bool,
     has_homography: bool = False,
     wall_ref_info: dict[str, Any] | None = None,
+    pin_samples: list[dict[str, float]] | None = None,
 ) -> dict[str, Any]:
     """Compute calibrated metric X/Y bay extents, Front px-to-m scale, and bounded Z scale."""
     cal = calibration if isinstance(calibration, dict) else {}
@@ -1233,6 +1627,30 @@ def _resolve_metric_calibration(
     else:
         method_parts.append("repose_perspective_bounded" if apply_repose else "aspect_bounded")
 
+    # Optional Top-View elevation control pins calibration
+    pin_peak_implied_m: float | None = None
+    if pin_samples:
+        valid_pins = [
+            p for p in pin_samples
+            if float(p.get("z_unit", 0.0)) > 0.08 and float(p.get("height_m", 0.0)) > 0.0
+        ]
+        if valid_pins:
+            max_pin_h = max(float(p["height_m"]) for p in valid_pins)
+            max_pin_cap = min(
+                25.0,
+                max(max_pin_h * 3.0, (0.65 if apply_repose else 2.8) * bay_ref_m),
+            )
+            implied_peaks = [
+                min(float(p["height_m"]) / float(p["z_unit"]), max_pin_cap)
+                for p in valid_pins
+            ]
+            pin_peak_implied_m = max(implied_peaks)
+            z_calibrated_max_m = min(
+                max_pin_cap,
+                0.78 * pin_peak_implied_m + 0.22 * z_calibrated_max_m,
+            )
+            method_parts.append(f"height_pins_cal ({len(valid_pins)} pins, peak={pin_peak_implied_m:.2f}m)")
+
     z_scale_ratio = (z_calibrated_max_m / raw_z_width_m) if raw_z_width_m > 1e-6 else 1.0
     front_px_to_m_eff = front_px_to_m_width * z_scale_ratio
 
@@ -1255,6 +1673,7 @@ def _resolve_metric_calibration(
         "scale_factor_input": float(eff_scale_factor),
         "homography_applied": bool(has_homography),
         "wall_ref_applied": bool(wall_ref_info is not None and wall_h_in is not None),
+        "pin_peak_implied_m": float(pin_peak_implied_m) if pin_peak_implied_m is not None else None,
     }
 
 
@@ -1271,8 +1690,14 @@ def _build_overlay_views(
     shed_info_front: dict[str, Any],
     cal_info: dict[str, Any],
     z_max_m: float,
+    y_base_curve: np.ndarray | None = None,
+    top_poly_pts: np.ndarray | None = None,
+    top_pins: list[dict[str, float]] | None = None,
+    front_crest_pts: np.ndarray | None = None,
+    front_floor_pts: np.ndarray | None = None,
+    wall_ref_info: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Render Stage 5: Calibrated Bay & Crest Overlay for Top and Front views."""
+    """Render Stage 6: Calibrated Bay, Crest & User Annotation Overlay for Top and Front views."""
     top_overlay = top_proc.copy()
     green_top = np.zeros_like(top_proc)
     green_top[top_mask > 0] = (0, 195, 75)
@@ -1284,6 +1709,26 @@ def _build_overlay_views(
     cv2.drawContours(top_overlay, [top_cnt], -1, (255, 255, 0), 2, cv2.LINE_AA)
     bx, by, bw, bh = bay_rect
     cv2.rectangle(top_overlay, (bx, by), (bx + bw, by + bh), (0, 210, 255), 3)
+
+    if top_poly_pts is not None and len(top_poly_pts) >= 3:
+        poly_int = np.round(top_poly_pts).astype(np.int32).reshape(-1, 1, 2)
+        cv2.polylines(top_overlay, [poly_int], isClosed=True, color=(50, 255, 80), thickness=2, lineType=cv2.LINE_AA)
+        for px_f, py_f in top_poly_pts:
+            cv2.circle(top_overlay, (int(round(px_f)), int(round(py_f))), 4, (50, 255, 80), -1, cv2.LINE_AA)
+
+    if top_pins:
+        for pin in top_pins:
+            px_i, py_i = int(round(pin["x"])), int(round(pin["y"]))
+            cv2.circle(top_overlay, (px_i, py_i), 7, (20, 24, 32), -1, cv2.LINE_AA)
+            cv2.circle(top_overlay, (px_i, py_i), 6, (0, 210, 255), 2, cv2.LINE_AA)
+            cv2.drawMarker(top_overlay, (px_i, py_i), (255, 255, 255), cv2.MARKER_CROSS, 10, 1, cv2.LINE_AA)
+            lbl = f"{pin['height_m']:.2f}m"
+            (tw, th), _ = cv2.getTextSize(lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
+            tx = min(top_overlay.shape[1] - tw - 8, max(4, px_i + 8))
+            ty = max(th + 8, py_i - 4)
+            cv2.rectangle(top_overlay, (tx - 3, ty - th - 3), (tx + tw + 3, ty + 3), (18, 22, 28), -1)
+            cv2.putText(top_overlay, lbl, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (80, 255, 160), 1, cv2.LINE_AA)
+
     bay_lbl = f"Calibrated Bay: {cal_info['bay_width_m']:.2f}m x {cal_info['bay_length_m']:.2f}m"
     cv2.putText(
         top_overlay,
@@ -1327,9 +1772,31 @@ def _build_overlay_views(
             cv2.LINE_AA,
         )
 
-    cv2.line(front_overlay, (0, y_base), (w_front - 1, y_base), (0, 180, 255), 2, cv2.LINE_AA)
+    if wall_ref_info is not None:
+        p1 = tuple(int(round(v)) for v in wall_ref_info["p1"])
+        p2 = tuple(int(round(v)) for v in wall_ref_info["p2"])
+        cv2.line(front_overlay, p1, p2, (255, 100, 255), 3, cv2.LINE_AA)
+        cv2.circle(front_overlay, p1, 5, (255, 100, 255), -1, cv2.LINE_AA)
+        cv2.circle(front_overlay, p2, 5, (255, 100, 255), -1, cv2.LINE_AA)
+
+    if y_base_curve is not None and y_base_curve.shape[0] == w_front:
+        floor_line_pts = np.column_stack([np.arange(w_front), np.round(y_base_curve).astype(np.int32)]).reshape(-1, 1, 2)
+        floor_col = (215, 225, 45) if front_floor_pts is not None else (0, 180, 255)
+        cv2.polylines(front_overlay, [floor_line_pts], isClosed=False, color=floor_col, thickness=2, lineType=cv2.LINE_AA)
+    else:
+        cv2.line(front_overlay, (0, y_base), (w_front - 1, y_base), (0, 180, 255), 2, cv2.LINE_AA)
+
+    if front_floor_pts is not None:
+        for fx_p, fy_p in front_floor_pts:
+            cv2.circle(front_overlay, (int(round(fx_p)), int(round(fy_p))), 4, (215, 225, 45), -1, cv2.LINE_AA)
+
     pts = np.column_stack([np.arange(w_front), np.round(y_top_curve).astype(np.int32)]).reshape(-1, 1, 2)
-    cv2.polylines(front_overlay, [pts], isClosed=False, color=(255, 255, 0), thickness=3, lineType=cv2.LINE_AA)
+    crest_col = (235, 80, 255) if front_crest_pts is not None else (255, 255, 0)
+    cv2.polylines(front_overlay, [pts], isClosed=False, color=crest_col, thickness=3, lineType=cv2.LINE_AA)
+    if front_crest_pts is not None:
+        for cx_p, cy_p in front_crest_pts:
+            cv2.circle(front_overlay, (int(round(cx_p)), int(round(cy_p))), 4, (235, 80, 255), -1, cv2.LINE_AA)
+
     cv2.putText(
         front_overlay,
         f"Peak Z: {z_max_m:.2f}m ({cal_info['front_px_to_m_eff']*1000:.2f} mm/px)",
@@ -1516,8 +1983,9 @@ def _build_stage6_heatmaps(
     bay_rect: tuple[int, int, int, int],
     y_top_curve: np.ndarray,
     y_base: int,
+    y_base_curve: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Render Stage 6: 2D Wave Elevation Heatmap for Top and Front views."""
+    """Render Stage 7: 2D Wave Elevation Heatmap for Top and Front views."""
     h_t, w_t = top_proc.shape[:2]
     z_max = max(float(np.max(Z)), 1e-6)
     z_norm = np.clip(Z / z_max, 0.0, 1.0).astype(np.float32)
@@ -1573,17 +2041,25 @@ def _build_stage6_heatmaps(
     h_f, w_f = front_proc.shape[:2]
     front_hm = (front_proc.astype(np.float32) * 0.45).astype(np.uint8)
     y_grid = np.arange(h_f, dtype=np.float32)[:, None]
-    h_col = np.maximum(0.0, float(y_base) - y_top_curve)[None, :]
+    y_base_arr = (
+        y_base_curve[None, :]
+        if (y_base_curve is not None and y_base_curve.shape[0] == w_f)
+        else np.full((1, w_f), float(y_base), dtype=np.float32)
+    )
+    h_col = np.maximum(0.0, y_base_arr - y_top_curve[None, :])
     h_max_px = max(float(np.max(h_col)), 1.0)
-    fill_mask = (y_grid >= y_top_curve[None, :]) & (y_grid <= float(y_base)) & (h_col > 1.0)
+    fill_mask = (y_grid >= y_top_curve[None, :]) & (y_grid <= y_base_arr) & (h_col > 1.0)
 
-    rel_z_front = np.clip((float(y_base) - y_grid) / h_max_px, 0.0, 1.0).astype(np.float32)
-    rel_z_front = np.repeat(rel_z_front, w_f, axis=1)
+    rel_z_front = np.clip((y_base_arr - y_grid) / h_max_px, 0.0, 1.0).astype(np.float32)
     front_heat = cv2.applyColorMap((rel_z_front * 255.0).astype(np.uint8), cv2.COLORMAP_TURBO)
     front_blend = cv2.addWeighted(front_proc, 0.25, front_heat, 0.75, 0)
     front_hm[fill_mask] = front_blend[fill_mask]
 
-    cv2.line(front_hm, (0, y_base), (w_f - 1, y_base), (0, 200, 255), 2, cv2.LINE_AA)
+    if y_base_curve is not None and y_base_curve.shape[0] == w_f:
+        base_pts = np.column_stack([np.arange(w_f), np.round(y_base_curve).astype(np.int32)]).reshape(-1, 1, 2)
+        cv2.polylines(front_hm, [base_pts], isClosed=False, color=(0, 200, 255), thickness=2, lineType=cv2.LINE_AA)
+    else:
+        cv2.line(front_hm, (0, y_base), (w_f - 1, y_base), (0, 200, 255), 2, cv2.LINE_AA)
     pts = np.column_stack([np.arange(w_f), np.round(y_top_curve).astype(np.int32)]).reshape(-1, 1, 2)
     cv2.polylines(front_hm, [pts], isClosed=False, color=(255, 255, 255), thickness=2, lineType=cv2.LINE_AA)
     cv2.putText(
@@ -1730,8 +2206,21 @@ def _build_calibration_metrics(
     z_mean_m: float,
     pile_fill_fraction: float,
     is_granular: bool,
+    annotations_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble JSON-safe calibration_metrics dict from resolved calibration state."""
+    ann_out = dict(annotations_summary) if isinstance(annotations_summary, dict) else {
+        "homography_corners_count": 4 if cal_info.get("homography_applied") else 0,
+        "wall_ref_points_count": 2 if cal_info.get("wall_ref_applied") else 0,
+        "top_pile_polygon_points": 0,
+        "top_height_pins_count": 0,
+        "front_crest_points_count": 0,
+        "front_floor_points_count": 0,
+        "has_user_annotations": bool(cal_info.get("homography_applied") or cal_info.get("wall_ref_applied")),
+    }
+    ann_out["pin_peak_implied_m"] = (
+        round(cal_info["pin_peak_implied_m"], 4) if cal_info.get("pin_peak_implied_m") is not None else None
+    )
     return {
         "calibration_mode": cal_info["calibration_mode"],
         "bay_width_m": round(cal_info["bay_width_m"], 4),
@@ -1756,6 +2245,7 @@ def _build_calibration_metrics(
         "scale_factor_input": round(cal_info["scale_factor_input"], 6),
         "homography_applied": bool(cal_info.get("homography_applied")),
         "wall_ref_applied": bool(cal_info.get("wall_ref_applied")),
+        "annotations_summary": ann_out,
     }
 
 
@@ -1768,6 +2258,11 @@ def _build_surface_cache_key(
     vlm_provider: str,
     vlm_model: str | None,
     has_api_key: bool,
+    cv_cfg: dict[str, Any] | None = None,
+    top_poly_pts: Any = None,
+    top_pins: Any = None,
+    front_crest_pts: Any = None,
+    front_floor_pts: Any = None,
 ) -> str:
     """Compute a stable SHA256 cache key for intermediate CV/VLM surface state."""
     h = hashlib.sha256()
@@ -1782,6 +2277,11 @@ def _build_surface_cache_key(
         "vlm_provider": vlm_provider,
         "vlm_model": vlm_model,
         "has_api_key": has_api_key,
+        "cv_cfg": cv_cfg,
+        "top_poly": top_poly_pts,
+        "top_pins": top_pins,
+        "front_crest": front_crest_pts,
+        "front_floor": front_floor_pts,
     }
     h.update(json.dumps(payload, sort_keys=True, default=str).encode("utf-8"))
     return h.hexdigest()[:24]
@@ -1827,6 +2327,7 @@ def recalibrate_cached_surface(
         is_granular=snap["is_granular"],
         has_homography=snap["has_homography"],
         wall_ref_info=snap["wall_ref_info"],
+        pin_samples=snap.get("pin_samples"),
     )
 
     X, Y, Z, volume, bay_bounds_m, pile_fill_fraction = _scale_normalized_surface(
@@ -1844,6 +2345,7 @@ def recalibrate_cached_surface(
         z_mean_m=z_mean_m,
         pile_fill_fraction=pile_fill_fraction,
         is_granular=snap["is_granular"],
+        annotations_summary=snap.get("annotations_summary"),
     )
 
     cal_sig = _calibration_signature(cal_cfg, eff_sf)
@@ -1938,8 +2440,13 @@ def process_pile_with_layers(
     homography_corners_top: Any = None,
     wall_ref_points_front: Any = None,
     render_3d_png: bool = False,
+    cv_config: dict[str, Any] | None = None,
+    top_pile_polygon: Any = None,
+    top_height_pins: Any = None,
+    front_crest_points: Any = None,
+    front_floor_points: Any = None,
 ) -> dict[str, Any]:
-    """Run the 6-stage VLM + solar-aware CV pipeline and metric 3D surface reconstruction.
+    """Run the 7-stage VLM + solar-aware CV pipeline and metric 3D surface reconstruction.
 
     Args:
         top_img: Top-view BGR image array of the pile/bay.
@@ -1953,11 +2460,16 @@ def process_pile_with_layers(
         homography_corners_top: Optional 4-point Top View bay quad (0..1 or px) for perspective warp.
         wall_ref_points_front: Optional 2-point Front View retaining wall reference line (0..1 or px).
         render_3d_png: If True, also render the Matplotlib 3D PNG eagerly (default False for speed).
+        cv_config: Optional dict with ``otsu_bias`` (-50..+50) and ``canny_scale`` (0.3..2.5).
+        top_pile_polygon: Optional >=3 Top View [x, y] polygon points (0..1 or px) tracing pile footprint.
+        top_height_pins: Optional >=1 Top View height control pins {x, y, height_m} or [x, y, height_m].
+        front_crest_points: Optional >=2 Front View [x, y] points tracing visible ridge peaks/valleys.
+        front_floor_points: Optional >=2 Front View [x, y] points tracing bay concrete floor / toe line.
 
     Returns:
-        Dictionary with keys: ``volume``, ``layers`` (6 WebP/JPEG stages), ``visualization_image``
+        Dictionary with keys: ``volume``, ``layers`` (7 WebP/JPEG stages), ``visualization_image``
         (None unless ``render_3d_png=True``), ``grid_shape``, ``surface_mesh``,
-        ``calibration_metrics``, ``solar_context``, ``vlm_analysis``, and ``cache_key``.
+        ``calibration_metrics``, ``edge_analysis``, ``solar_context``, ``vlm_analysis``, and ``cache_key``.
     """
     sf_val = float(scale_factor)
     if not math.isfinite(sf_val) or sf_val <= 0.0:
@@ -1965,17 +2477,50 @@ def process_pile_with_layers(
 
     top_bgr_orig = _ensure_bgr(top_img, "top_img")
     front_bgr_orig = _ensure_bgr(front_img, "front_img")
+    cv_cfg = _parse_cv_config(cv_config)
 
     # Optional 4-corner Top View homography rectification
     corners_px = _parse_homography_corners(homography_corners_top, top_bgr_orig.shape[1], top_bgr_orig.shape[0])
     has_homography = corners_px is not None
+    homography_mat: np.ndarray | None = None
     if corners_px is not None:
-        top_proc, top_ratio = _warp_top_view_homography(top_bgr_orig, corners_px)
+        top_proc, top_ratio, homography_mat = _warp_top_view_homography(top_bgr_orig, corners_px)
     else:
         top_proc, top_ratio = _resize_for_processing(top_bgr_orig)
 
     front_proc, _ = _resize_for_processing(front_bgr_orig)
-    wall_ref_info = _parse_wall_ref_points(wall_ref_points_front, front_proc.shape[1], front_proc.shape[0])
+    wall_ref_info = _parse_wall_ref_points(
+        wall_ref_points_front,
+        front_proc.shape[1],
+        front_proc.shape[0],
+        w_orig=front_bgr_orig.shape[1],
+        h_orig=front_bgr_orig.shape[0],
+    )
+
+    top_poly_pts, user_top_poly_mask = _parse_top_pile_polygon(
+        top_pile_polygon,
+        top_bgr_orig.shape[:2],
+        top_proc.shape[:2],
+        homography_mat,
+    )
+    top_pins = _parse_top_height_pins(
+        top_height_pins,
+        top_bgr_orig.shape[:2],
+        top_proc.shape[:2],
+        homography_mat,
+    )
+    front_crest_pts = _parse_front_polyline_points(
+        front_crest_points,
+        front_bgr_orig.shape[:2],
+        front_proc.shape[:2],
+        min_pts=2,
+    )
+    front_floor_pts = _parse_front_polyline_points(
+        front_floor_points,
+        front_bgr_orig.shape[:2],
+        front_proc.shape[:2],
+        min_pts=2,
+    )
 
     # 1) Geospatial Solar Ephemeris
     solar_ctx_cv, solar_context_out = _resolve_solar_context(geospatial)
@@ -1997,6 +2542,11 @@ def process_pile_with_layers(
         vlm_provider,
         vlm_model,
         bool(vlm_api_key),
+        cv_cfg=cv_cfg,
+        top_poly_pts=top_poly_pts.round(2).tolist() if top_poly_pts is not None else None,
+        top_pins=top_pins,
+        front_crest_pts=front_crest_pts.round(2).tolist() if front_crest_pts is not None else None,
+        front_floor_pts=front_floor_pts.round(2).tolist() if front_floor_pts is not None else None,
     )
 
     with _SURFACE_CACHE_LOCK:
@@ -2017,6 +2567,7 @@ def process_pile_with_layers(
             "grid_shape": recal["grid_shape"],
             "surface_mesh": recal["surface_mesh"],
             "calibration_metrics": recal["calibration_metrics"],
+            "edge_analysis": cached_snap["edge_analysis"],
             "solar_context": cached_snap["solar_context"],
             "vlm_analysis": vlm_summary,
             "cache_key": cache_key,
@@ -2067,10 +2618,44 @@ def process_pile_with_layers(
         is_front=True,
     )
 
+    # 4) Valid-Region Bilateral Otsu Sand Threshold & Adaptive Canny Edges (Stage 4)
+    top_edge_res = _compute_sand_otsu_and_canny(
+        top_proc,
+        top_comp,
+        shed_top,
+        shadow_mask=vlm_res.get("top_shadow_mask"),
+        is_front=False,
+        otsu_bias=cv_cfg["otsu_bias"],
+        canny_scale=cv_cfg["canny_scale"],
+    )
+    front_edge_res = _compute_sand_otsu_and_canny(
+        front_proc,
+        front_comp,
+        shed_front,
+        shadow_mask=vlm_res.get("front_shadow_mask"),
+        is_front=True,
+        otsu_bias=cv_cfg["otsu_bias"],
+        canny_scale=cv_cfg["canny_scale"],
+    )
+    edge_analysis = {
+        "otsu_bias": cv_cfg["otsu_bias"],
+        "canny_scale": cv_cfg["canny_scale"],
+        "top_otsu_threshold": top_edge_res["otsu_threshold"],
+        "top_canny_low": top_edge_res["canny_low"],
+        "top_canny_high": top_edge_res["canny_high"],
+        "top_otsu_sand_pct": top_edge_res["otsu_sand_pct"],
+        "top_edge_density_pct": top_edge_res["edge_density_pct"],
+        "front_otsu_threshold": front_edge_res["otsu_threshold"],
+        "front_canny_low": front_edge_res["canny_low"],
+        "front_canny_high": front_edge_res["canny_high"],
+        "front_otsu_sand_pct": front_edge_res["otsu_sand_pct"],
+        "front_edge_density_pct": front_edge_res["edge_density_pct"],
+    }
+
     # Initial gradient for top-view segmentation
     _, grad_top, _ = _compute_wave_ridge_and_gradient(top_l, shed_top)
 
-    # 4) Segment Top Bay & Front Wave Crest Profile
+    # Segment Top Bay & Front Wave Crest Profile (auxiliary Otsu/Canny cues + user polygon/crest/floor)
     top_mask, top_cnt, bay_rect, bay_mask, top_is_granular = _segment_top_bay_and_pile(
         top_comp,
         top_proc,
@@ -2080,13 +2665,34 @@ def process_pile_with_layers(
         vlm_sand_mask=vlm_res.get("top_sand_mask"),
         vlm_shadow_mask=vlm_res.get("top_shadow_mask"),
         vlm_bbox=vlm_res.get("top_pile_bbox"),
+        otsu_mask=top_edge_res["otsu_mask"],
+        canny_edges=top_edge_res["canny_edges"],
+        cv_cfg=cv_cfg,
     )
+    h_tp, w_tp = top_proc.shape[:2]
     if has_homography:
-        h_tp, w_tp = top_proc.shape[:2]
         bay_rect = (0, 0, w_tp, h_tp)
         bay_mask = np.full((h_tp, w_tp), 255, dtype=np.uint8)
         if np.count_nonzero(top_mask) < 0.05 * float(h_tp * w_tp):
             top_mask = bay_mask.copy()
+
+    if user_top_poly_mask is not None:
+        if not has_homography:
+            px_u, py_u, pw_u, ph_u = cv2.boundingRect(user_top_poly_mask)
+            bx0, by0, bw0, bh0 = bay_rect
+            ux0 = max(0, min(bx0, px_u))
+            uy0 = max(0, min(by0, py_u))
+            ux1 = min(w_tp, max(bx0 + bw0, px_u + pw_u))
+            uy1 = min(h_tp, max(by0 + bh0, py_u + ph_u))
+            bay_rect = (ux0, uy0, max(8, ux1 - ux0), max(8, uy1 - uy0))
+            bay_mask = np.zeros((h_tp, w_tp), dtype=np.uint8)
+            bay_mask[uy0 : uy0 + bay_rect[3], ux0 : ux0 + bay_rect[2]] = 255
+        poly_clipped = cv2.bitwise_and(user_top_poly_mask, bay_mask)
+        if np.count_nonzero(poly_clipped) >= 16:
+            top_mask = poly_clipped
+            poly_cnts, _ = cv2.findContours(top_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if poly_cnts:
+                top_cnt = max(poly_cnts, key=cv2.contourArea)
 
     front_mask, front_h_px, y_top_curve, y_base, front_x_span, front_is_granular = _segment_front_pile_and_crest(
         front_comp,
@@ -2096,23 +2702,49 @@ def process_pile_with_layers(
         vlm_sand_mask=vlm_res.get("front_sand_mask"),
         vlm_shadow_mask=vlm_res.get("front_shadow_mask"),
         vlm_bbox=vlm_res.get("front_pile_bbox"),
+        otsu_mask=front_edge_res["otsu_mask"],
+        canny_edges=front_edge_res["canny_edges"],
+        cv_cfg=cv_cfg,
+    )
+    front_mask, front_h_px, y_top_curve, y_base_curve, y_base, front_x_span = _apply_front_annotations(
+        front_mask=front_mask,
+        front_h_px=front_h_px,
+        y_top_curve=y_top_curve,
+        y_base=y_base,
+        front_x_span=front_x_span,
+        front_crest_pts=front_crest_pts,
+        front_floor_pts=front_floor_pts,
     )
     is_granular = bool(top_is_granular or front_is_granular)
 
-    # 5) Directional Shape-from-Shading Wave Height Cue & Stage 4 Map
+    # 5) Directional Shape-from-Shading Wave Height Cue & Stage 5 Map
     shading_delta_top = geospatial_solar.estimate_shading_height_delta(
         top_l,
         top_mask,
         solar_ctx_cv,
     )
-    top_stage4_vis, grad_top, ridge_top = _compute_wave_ridge_and_gradient(
+    top_stage5_wave_vis, grad_top, ridge_top = _compute_wave_ridge_and_gradient(
         top_l,
         shed_top,
         shading_delta=shading_delta_top,
     )
-    front_stage4_vis, _, _ = _compute_wave_ridge_and_gradient(front_l, shed_front)
+    front_stage5_wave_vis, _, _ = _compute_wave_ridge_and_gradient(front_l, shed_front)
 
-    # 6) Metric 3D Calibration & Surface Grid Integration
+    # 6) Normalized Surface Preparation, Pin Sampling, & Metric 3D Calibration
+    norm_surface = _prepare_normalized_surface(
+        top_mask=top_mask,
+        bay_mask=bay_mask,
+        bay_rect=bay_rect,
+        top_l=top_l,
+        ridge_top=ridge_top,
+        shading_delta_top=shading_delta_top,
+        front_h_px=front_h_px,
+        front_x_span=front_x_span,
+        nx=_GRID_NX,
+        ny=_GRID_NY,
+    )
+    pin_samples = _sample_pin_z_unit(top_pins, norm_surface["z_unit"], bay_rect)
+
     cal_info = _resolve_metric_calibration(
         calibration=calibration,
         scale_factor=sf_val,
@@ -2127,19 +2759,7 @@ def process_pile_with_layers(
         is_granular=is_granular,
         has_homography=has_homography,
         wall_ref_info=wall_ref_info,
-    )
-
-    norm_surface = _prepare_normalized_surface(
-        top_mask=top_mask,
-        bay_mask=bay_mask,
-        bay_rect=bay_rect,
-        top_l=top_l,
-        ridge_top=ridge_top,
-        shading_delta_top=shading_delta_top,
-        front_h_px=front_h_px,
-        front_x_span=front_x_span,
-        nx=_GRID_NX,
-        ny=_GRID_NY,
+        pin_samples=pin_samples,
     )
     X, Y, Z, volume, bay_bounds_m, pile_fill_fraction = _scale_normalized_surface(
         norm_surface,
@@ -2150,8 +2770,8 @@ def process_pile_with_layers(
     pos_z = Z[Z > 0]
     z_mean_m = float(np.mean(pos_z)) if pos_z.size > 0 else 0.0
 
-    # Stage 5: Calibrated Bay & Crest Overlay
-    top_stage5_vis, front_stage5_vis = _build_overlay_views(
+    # Stage 6: Calibrated Bay, Crest & User Annotations Overlay
+    top_stage6_vis, front_stage6_vis = _build_overlay_views(
         top_proc=top_proc,
         front_proc=front_proc,
         top_mask=top_mask,
@@ -2164,22 +2784,23 @@ def process_pile_with_layers(
         shed_info_front=shed_info_front,
         cal_info=cal_info,
         z_max_m=z_max_m,
+        y_base_curve=y_base_curve,
+        top_poly_pts=top_poly_pts,
+        top_pins=top_pins,
+        front_crest_pts=front_crest_pts,
+        front_floor_pts=front_floor_pts,
+        wall_ref_info=wall_ref_info,
     )
-    if wall_ref_info is not None:
-        p1 = tuple(int(round(v)) for v in wall_ref_info["p1"])
-        p2 = tuple(int(round(v)) for v in wall_ref_info["p2"])
-        cv2.line(front_stage5_vis, p1, p2, (255, 100, 255), 3, cv2.LINE_AA)
-        cv2.circle(front_stage5_vis, p1, 5, (255, 100, 255), -1)
-        cv2.circle(front_stage5_vis, p2, 5, (255, 100, 255), -1)
 
-    # Stage 6: 2D Wave Elevation Heatmap
-    top_stage6_vis, front_stage6_vis = _build_stage6_heatmaps(
+    # Stage 7: 2D Wave Elevation Heatmap
+    top_stage7_vis, front_stage7_vis = _build_stage6_heatmaps(
         top_proc=top_proc,
         front_proc=front_proc,
         Z=Z,
         bay_rect=bay_rect,
         y_top_curve=y_top_curve,
         y_base=y_base,
+        y_base_curve=y_base_curve,
     )
 
     top_sem_vis = vlm_res["top_overlay"]
@@ -2194,6 +2815,11 @@ def process_pile_with_layers(
         f"({solar_context_out.get('lighting_condition')}, elev {solar_context_out.get('solar_elevation_deg')}°)."
         if solar_context_out.get("available")
         else "Bilateral Retinex + CLAHE shadow compensation with shed truss/sky suppression."
+    )
+    edge_desc = (
+        f"Non-shed bilateral Otsu threshold (Top T={edge_analysis['top_otsu_threshold']}, "
+        f"Front T={edge_analysis['front_otsu_threshold']}, bias={cv_cfg['otsu_bias']:+d}) and adaptive Canny edges "
+        f"(Top [{edge_analysis['top_canny_low']},{edge_analysis['top_canny_high']}], scale={cv_cfg['canny_scale']:.2f})."
     )
 
     layers = [
@@ -2216,27 +2842,50 @@ def process_pile_with_layers(
             "front_image": _encode_preview_data_uri(front_stage3_vis),
         },
         {
-            "name": "Stage 4: Wave-Ridge & Sun-Slope Gradient",
-            "description": "Multi-scale Sobel gradient, DoG wave crests, and directional solar shape-from-shading slopes.",
-            "top_image": _encode_preview_data_uri(top_stage4_vis),
-            "front_image": _encode_preview_data_uri(front_stage4_vis),
+            "name": "Stage 4: Canny Edges & Otsu Sand Threshold",
+            "description": edge_desc,
+            "top_image": _encode_preview_data_uri(top_edge_res["edge_vis"]),
+            "front_image": _encode_preview_data_uri(front_edge_res["edge_vis"]),
         },
         {
-            "name": "Stage 5: Calibrated Bay & Crest Overlay",
+            "name": "Stage 5: Wave-Ridge & Sun-Slope Gradient",
+            "description": "Multi-scale Sobel gradient, DoG wave crests, and directional solar shape-from-shading slopes.",
+            "top_image": _encode_preview_data_uri(top_stage5_wave_vis),
+            "front_image": _encode_preview_data_uri(front_stage5_wave_vis),
+        },
+        {
+            "name": "Stage 6: Calibrated Bay & Crest Overlay",
             "description": (
                 f"Metric bay footprint ({cal_info['bay_width_m']:.2f}m × {cal_info['bay_length_m']:.2f}m) "
                 f"and calibrated front wave crest profile (Peak Z: {z_max_m:.2f}m)."
             ),
-            "top_image": _encode_preview_data_uri(top_stage5_vis),
-            "front_image": _encode_preview_data_uri(front_stage5_vis),
-        },
-        {
-            "name": "Stage 6: 2D Wave Elevation Heatmap",
-            "description": "Color-mapped metric wave elevation Z(X,Y) with iso-contours inside the calibrated rectangular bay.",
             "top_image": _encode_preview_data_uri(top_stage6_vis),
             "front_image": _encode_preview_data_uri(front_stage6_vis),
         },
+        {
+            "name": "Stage 7: 2D Wave Elevation Heatmap",
+            "description": "Color-mapped metric wave elevation Z(X,Y) with iso-contours inside the calibrated rectangular bay.",
+            "top_image": _encode_preview_data_uri(top_stage7_vis),
+            "front_image": _encode_preview_data_uri(front_stage7_vis),
+        },
     ]
+
+    annotations_summary = {
+        "homography_corners_count": 4 if has_homography else 0,
+        "wall_ref_points_count": 2 if wall_ref_info is not None else 0,
+        "top_pile_polygon_points": int(len(top_poly_pts)) if top_poly_pts is not None else 0,
+        "top_height_pins_count": len(top_pins),
+        "front_crest_points_count": int(len(front_crest_pts)) if front_crest_pts is not None else 0,
+        "front_floor_points_count": int(len(front_floor_pts)) if front_floor_pts is not None else 0,
+        "has_user_annotations": bool(
+            has_homography
+            or wall_ref_info is not None
+            or top_poly_pts is not None
+            or len(top_pins) > 0
+            or front_crest_pts is not None
+            or front_floor_pts is not None
+        ),
+    }
 
     viz_uri = _render_3d_surface_plot(X, Y, Z, volume, bay_bounds_m, cal_info) if render_3d_png else None
     surface_mesh = _export_surface_mesh(X, Y, Z, nx_mesh=_MESH_NX, ny_mesh=_MESH_NY)
@@ -2246,6 +2895,7 @@ def process_pile_with_layers(
         z_mean_m=z_mean_m,
         pile_fill_fraction=pile_fill_fraction,
         is_granular=is_granular,
+        annotations_summary=annotations_summary,
     )
 
     cal_sig = _calibration_signature(calibration, sf_val)
@@ -2262,6 +2912,9 @@ def process_pile_with_layers(
             "is_granular": is_granular,
             "has_homography": has_homography,
             "wall_ref_info": wall_ref_info,
+            "pin_samples": pin_samples,
+            "annotations_summary": dict(annotations_summary),
+            "edge_analysis": dict(edge_analysis),
             "norm_surface": norm_surface,
             "layers": layers,
             "solar_context": solar_context_out,
@@ -2288,6 +2941,7 @@ def process_pile_with_layers(
         "grid_shape": [_GRID_NY, _GRID_NX],
         "surface_mesh": surface_mesh,
         "calibration_metrics": calibration_metrics,
+        "edge_analysis": edge_analysis,
         "solar_context": solar_context_out,
         "vlm_analysis": vlm_summary,
         "cache_key": cache_key,
